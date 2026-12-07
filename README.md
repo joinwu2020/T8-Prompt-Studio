@@ -57,7 +57,7 @@
 
 | 套件 / 程式 | 何時需要 |
 |---|---|
-| `llama-server`（[llama.cpp v1.1.1](https://github.com/ggml-org/llama.cpp/releases/tag/v1.1.1) 以上） | 使用「本地 GGUF」來源時。**建議用這個**，在設定頁填入路徑即可 |
+| `llama-server`（[llama.cpp v1.1.1](https://github.com/ggml-org/llama.cpp/releases/) 以上） | 使用「本地 GGUF」來源時。**建議用這個**，在設定頁填入路徑即可 |
 | `llama-cpp-python` | 本地 GGUF 的備援。預設停用，因為 Windows 上常因缺少 `llama.dll` 而無法載入 |
 
 ---
@@ -150,7 +150,7 @@ H3 的 Ref2VA、Qwen Image 與 H3 Image 的圖像編輯會把參考圖以 base64
 
 節點內建的本地 GGUF 只能用固定的啟動參數。像 Qwen4-35B-A3B 這種需要新版 llama.cpp 和特殊參數的模型，建議自己開 llama-server，再用「OpenAI 相容」來源連過去。
 
-1. 下載 [llama.cpp v1.1.1](https://github.com/ggml-org/llama.cpp/releases/tag/v1.1.1)（build b12977，已包含 Qwen4 支援；Qwen4 至少需要 b12971）。RTX 50 系列選 `llama-…-bin-win-cuda-13.5-x64.zip`，再加上 `cudart-llama-bin-win-cuda-13.5-x64.zip`，兩個解壓到同一個資料夾。執行 `llama-server --version` 確認是 b12977。
+1. 下載 [llama.cpp v1.1.1](https://github.com/ggml-org/llama.cpp/releases/)（build b12977，已包含 Qwen4 支援；Qwen4 至少需要 b12971）。RTX 50 系列選 `llama-…-bin-win-cuda-13.5-x64.zip`，再加上 `cudart-llama-bin-win-cuda-13.5-x64.zip`，兩個解壓到同一個資料夾。執行 `llama-server --version` 確認是 b12977。
 2. 下載模型：`hf download SC117/Qwen4-35B-A3B-abliterated-UD-GGUF --include "UD-Q4_K_M/*" "mmproj-BF16.gguf" --local-dir .`
 3. 啟動（`-m` 指第一個分片，第二個會自動載入；`-ot per_layer_token_embd=CPU` 把 PLE 表放到 CPU，Q4_K_M 才放得進 32 GB 顯存）：
 
@@ -170,14 +170,14 @@ llama-server -m UD-Q4_K_M\Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.ggu
 
 ### 本地 GGUF（節點內建 llama.cpp）
 
-1. 到 [llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) 下載符合你顯卡的版本（NVIDIA 選 CUDA 版），解壓到任一資料夾。建議用 [v1.1.1](https://github.com/ggml-org/llama.cpp/releases/tag/v1.1.1) 以上；要跑 Qwen4 至少需要 b12971。
+1. 到 [llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) 下載符合你顯卡的版本（NVIDIA 選 CUDA 版），解壓到任一資料夾。建議用 [v1.1.1](https://github.com/ggml-org/llama.cpp/releases/) 以上；要跑 Qwen4 至少需要 b12971。
 2. 在「本地 llama.cpp 與全域設定」的「llama-server 執行檔路徑」填入 `C:\llama.cpp\llama-server.exe`，或它所在的資料夾。
 3. 按「🔍 檢查本地執行環境」，確認出現「✅ 將使用」。
 4. 把 `.gguf` 模型放進 `ComfyUI/models/LLM/`（或在「模型根目錄」改成其他位置，模型放在其下的 `LLM/`），按「↻ 掃描 GGUF」後選擇模型與 mmproj。
 
 「llama-server 額外啟動參數」會接在節點的固定參數後面；同名參數（例如 `-c`、`-ctk`、`-ngl`、`--fit`）以這裡為準，`-ot` 可以寫多次。模型、mmproj、host、port、api-key 由節點管理，不能覆寫。實際的完整啟動命令會印在終端機（`[T8 WebUI] 啟動 llama-server：…`）。
 
-用內建路線跑 Qwen4-35B-A3B：llama-server 換成 [v1.1.1](https://github.com/ggml-org/llama.cpp/releases/tag/v1.1.1)，按「套用 Qwen4-35B-A3B 建議參數」（`-ot per_layer_token_embd=CPU --fit on`），在 API 來源選第一個分片 `…-00001-of-00002.gguf` 與 `mmproj-BF16.gguf`。「允許退回 llama-cpp-python」保持關閉，節點才會用這個 llama-server。
+用內建路線跑 Qwen4-35B-A3B：llama-server 換成 [v1.1.1](https://github.com/ggml-org/llama.cpp/releases/)，按「套用 Qwen4-35B-A3B 建議參數」（`-ot per_layer_token_embd=CPU --fit on`），在 API 來源選第一個分片 `…-00001-of-00002.gguf` 與 `mmproj-BF16.gguf`。「允許退回 llama-cpp-python」保持關閉，節點才會用這個 llama-server。
 
 也可以在節點資料夾執行 `python install_local_qwen.py --runtime`，讓節點自行下載它驗證過的 llama-server，這樣就不用填路徑。
 
