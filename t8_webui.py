@@ -44,6 +44,36 @@ def _opt(mod, name, fallback):
     return fallback
 
 
+def ND(fn, name, options=None, fallback=None):
+    """取節點函式的參數預設值，讓 WebUI 預設和 ComfyUI 節點一致"""
+    try:
+        d = inspect.signature(fn).parameters[name].default
+    except (KeyError, TypeError, ValueError):
+        d = inspect.Parameter.empty
+    if d is inspect.Parameter.empty or d is None:
+        d = fallback
+    if options is not None:
+        options = list(options)
+        if d not in options:
+            d = fallback if fallback in options else (options[0] if options else None)
+    return d
+
+
+_AUDIT_SKIP = {"cls", "self", "kwargs", "recovery_slot", "recovery_action", "provider_config", "session",
+               "progress_callback", "enable_progress"}
+
+
+def audit(tab, fn, handled):
+    """節點新增了 WebUI 沒有對應的參數時，在終端機提醒（避免默默背離）"""
+    try:
+        params = set(inspect.signature(fn).parameters) - _AUDIT_SKIP
+    except (TypeError, ValueError):
+        return
+    missing = sorted(params - set(handled))
+    if missing:
+        _WARN.append(f"{tab}：節點有 WebUI 未對應的參數（使用節點預設）：{', '.join(missing)}")
+
+
 def _first(options, preferred=None, prefix=None):
     if preferred in options:
         return preferred
@@ -85,7 +115,11 @@ PROFILE_DEFAULTS = {
     "local_mmproj": getattr(LOCAL_RT, "AUTO_MMPROJ", LOCAL_RT.DEFAULT_MMPROJ_FILENAME),
     "local_context_size": LOCAL_PV.DEFAULT_CONTEXT_SIZE, "local_max_tokens": LOCAL_PV.DEFAULT_MAX_TOKENS,
     "local_think_mode": LOCAL_PV.LOCAL_THINK_OFF, "local_unload_policy": LOCAL_PV.LOCAL_UNLOAD_AFTER_RUN,
+    "local_reasoning_effort": "medium",
+    "local_comfy_memory_policy": (list(getattr(LOCAL_RT, "LOCAL_COMFY_MEMORY_POLICIES", [""])) or [""])[0],
+    "local_video_sample_fps": float(getattr(LOCAL_PV, "DEFAULT_VIDEO_SAMPLE_FPS", 1.0)),
     "strata_allow_private": False,
+    "extra_body": "",
 }
 DEFAULT_PROFILES = [
     {**PROFILE_DEFAULTS, "name": "LM Studio", "type": T_OPENAI,
@@ -97,6 +131,7 @@ DEFAULT_CFG = {
     "default_profile": "LM Studio",
     "models_dir": str(B.MODELS_DIR),
     "llama_server_path": "",
+    "llama_server_args": "",
     "allow_llama_cpp_python": False,
     "concurrency": 8,
     "save_keys": True,
@@ -122,7 +157,7 @@ def _migrate(raw: dict) -> dict:
                       "model": raw.get("workshop_custom_model", "")})
     old = _LEGACY_CHANNELS.get(raw.get("channel"), T_OPENAI)
     default = next((p["name"] for p in profs if p["type"] == old), profs[0]["name"])
-    keep = {k: raw[k] for k in ("models_dir", "llama_server_path", "allow_llama_cpp_python", "concurrency", "save_keys")
+    keep = {k: raw[k] for k in ("models_dir", "llama_server_path", "llama_server_args", "allow_llama_cpp_python", "concurrency", "save_keys")
             if k in raw}
     return {**keep, "profiles": profs, "default_profile": default}
 
@@ -147,8 +182,9 @@ def profile_names(cfg=None):
 
 
 def get_profile(name):
-    return next((p for p in CFG["profiles"] if p["name"] == name),
-                next(p for p in CFG["profiles"] if p["name"] == CFG["default_profile"]))
+    p = next((p for p in CFG["profiles"] if p["name"] == name),
+             next(p for p in CFG["profiles"] if p["name"] == CFG["default_profile"]))
+    return {**PROFILE_DEFAULTS, **p}   # 舊設定檔缺少的新欄位用預設值補上
 
 
 def save_cfg():
@@ -215,6 +251,64 @@ def _available_with_custom():
     return specs, warnings
 
 
+# ── llama-server 額外啟動參數：加在節點的固定參數後面，同名參數以使用者的為準 ──
+import shlex  # noqa: E402
+
+_ARG_ALIASES = {"-c": "--ctx-size", "-ngl": "--n-gpu-layers", "--gpu-layers": "--n-gpu-layers",
+                "-fa": "--flash-attn", "-ctk": "--cache-type-k", "-ctv": "--cache-type-v", "-np": "--parallel",
+                "-ot": "--override-tensor", "-t": "--threads", "-b": "--batch-size", "-ub": "--ubatch-size",
+                "-fit": "--fit", "-fitt": "--fit-target"}
+_ARG_LOCKED = {"--model", "-m", "--alias", "-a", "--api-key", "--host", "--port", "--mmproj", "-mm"}
+QWEN4_SERVER_ARGS = "-ot per_layer_token_embd=CPU --fit on"
+
+
+def parse_server_args(text):
+    """回傳 (tokens, 錯誤訊息)"""
+    try:
+        toks = shlex.split(str(text or "").replace("\r", " ").replace("\n", " "), posix=True)
+    except ValueError as e:
+        return [], f"參數格式錯誤：{e}"
+    bad = sorted({t for t in toks if t.split("=", 1)[0] in _ARG_LOCKED})
+    if bad:
+        return [], f"這些參數由節點管理，不能覆寫：{', '.join(bad)}（模型、mmproj 請在 API 來源裡選）"
+    return toks, ""
+
+
+def _canon(flag):
+    return _ARG_ALIASES.get(flag, flag)
+
+
+def merge_server_args(base, extra):
+    """把 extra 接在 base 後面；extra 裡出現的旗標會先從 base 移除（連同它的值）"""
+    user_flags = {_canon(t.split("=", 1)[0]) for t in extra if t.startswith("-")}
+    user_flags.discard("--override-tensor")   # -ot 可以重複，不覆蓋
+    out, i = [base[0]], 1
+    while i < len(base):
+        t = base[i]
+        has_val = i + 1 < len(base) and not base[i + 1].startswith("-")
+        if t.startswith("-") and _canon(t) in user_flags:
+            i += 2 if has_val else 1
+            continue
+        out.append(t)
+        i += 1
+    return out + list(extra)
+
+
+_orig_start_arguments = RT_STD.LlamaServer._start_arguments
+
+
+def _start_arguments_with_extra(self):
+    base = _orig_start_arguments(self)
+    extra, err = parse_server_args(CFG.get("llama_server_args"))
+    if err:
+        raise RT_STD.LocalQwenRuntimeError(f"llama-server 額外啟動參數：{err}")
+    args = merge_server_args(base, extra) if extra else base
+    shown = [("***" if i and args[i - 1] == "--api-key" else a) for i, a in enumerate(args)]
+    print("[T8 WebUI] 啟動 llama-server：" + " ".join(shlex.quote(a) for a in shown), flush=True)
+    return args
+
+
+RT_STD.LlamaServer._start_arguments = _start_arguments_with_extra
 RT_STD.load_python_runtime_spec = _safe_python_spec
 RT_STD.available_runtime_specs = _available_with_custom
 
@@ -264,9 +358,18 @@ def provider_kwargs(profile_name: str) -> dict:
         "local_model": p["local_model"], "local_mmproj": p["local_mmproj"],
         "local_context_size": int(p["local_context_size"]), "local_max_tokens": int(p["local_max_tokens"]),
         "local_think_mode": p["local_think_mode"], "local_unload_policy": p["local_unload_policy"],
+        "local_reasoning_effort": p["local_reasoning_effort"],
+        "local_comfy_memory_policy": p["local_comfy_memory_policy"],
+        "local_video_sample_fps": float(p["local_video_sample_fps"]),
     }
+    _TL.extra_body = None
     if t == T_OPENAI:
         kw.update(api_key=p["api_key"], openai_base_url=p["base_url"], custom_model=p["model"])
+        try:
+            extra = json.loads(p.get("extra_body") or "{}")
+            _TL.extra_body = extra if isinstance(extra, dict) and extra else None
+        except ValueError:
+            pass
     elif t == T_SEEDANCE:
         kw.update(api_key=p["api_key"])
     elif t == T_WORKSHOP:
@@ -304,9 +407,19 @@ class _PreviewStop(Exception):
     pass
 
 
+def _deep_merge(base, extra):
+    out = dict(base)
+    for k, v in extra.items():
+        out[k] = _deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
 def _patched_request(self, method, url, *args, **kwargs):
     cap = getattr(_TL, "cap", None)
     payload = kwargs.get("json")
+    extra = getattr(_TL, "extra_body", None)
+    if extra and str(method).upper() == "POST" and isinstance(payload, dict) and "messages" in payload:
+        payload = kwargs["json"] = _deep_merge(payload, extra)
     if cap is not None and str(method).upper() == "POST" and isinstance(payload, dict) and "messages" in payload:
         cap["payloads"].append(payload)
         if cap["dry"]:
@@ -717,30 +830,46 @@ H3_TASKS = _opt(h3, "TASK_TYPE_LABELS", ["Ref2VA（参考图/视频生音视频�
 H3_PROMPT_MODES = _opt(h3, "PROMPT_MODES", ["官方增强", "参考模板融合"])
 
 
+H3_NODE = h3.MiniMaxH3PromptEnhancer.execute
+H3_DEF = h3.enhance_prompt          # execute 的前五個參數沒有預設值，改從這裡取
+try:
+    H3_RELAY = B.load("h3_prompt_relay")
+    RELAY_MODES = [H3_RELAY.NORMAL, H3_RELAY.RELAY]
+except Exception as _e:  # noqa: BLE001
+    RELAY_MODES = []
+    _WARN.append(f"節點沒有 Prompt Relay 模組：{_e}")
+
+
 def run_h3(channel, tpl, prompt, task, first, last, gallery, duration, shots, rewrite, lang, words,
            preset, director, quality, creation, profile, prompt_mode, ref_template, ref_ctx, constraints,
            video_urls, seed, rule_names, rule_target, color_sel=None, color_scope=None, creator_sel=None,
-           storyboard=None):
+           storyboard=None, relay_mode=None, relay_count=0, relay_secs=0, relay_ranges=""):
+    """直接呼叫 ComfyUI 節點的 execute，與節點走完全相同的前處理（Skill、風格、Relay、渠道合併）"""
     constraints, ref_template, prompt_mode = apply_rules(
         rule_names, rule_target, "h3", constraints, ref_template, prompt_mode, H3_PROMPT_MODES)
-    return call_filtered(
-        h3.enhance_prompt, prompt=prompt, task_type=task, duration_seconds=int(duration),
-        shot_count=_opt(h3, "AUTO_SHOT_COUNT", "AUTO") if int(shots) == 0 else str(int(shots)),
+    relay = {} if not RELAY_MODES else dict(
+        relay_mode=relay_mode or RELAY_MODES[0], relay_event_count=int(relay_count or 0),
+        relay_duration_seconds=float(relay_secs or 0), relay_time_ranges=relay_ranges or "")
+    out = call_filtered(
+        H3_NODE, prompt=prompt, task_type=task, duration_seconds=int(duration),
+        shot_count=shots,
         rewrite_mode=rewrite, description_word_target=int(words), output_language=lang,
         official_skill_profile=profile, prompt_mode=prompt_mode, reference_template=ref_template,
         case_template=tpl or NONE_TPL, creative_preset=preset, director_skill=director,
         quality_mode=quality, creation_mode=creation, first_frame=to_array(first), last_frame=to_array(last),
         reference_images=gallery_dict(gallery, 9), reference_context=ref_ctx, constraints=constraints,
-        openai_video_urls=video_urls, seed=int(seed),
+        openai_video_urls=video_urls, seed=int(seed), **relay,
         **style_configs(color_sel, color_scope, creator_sel, storyboard), **provider_kwargs(channel))
+    vals = list(tuple(out)) + ["", "", "", 0, ""]
+    return vals[0], vals[1], vals[2], vals[3], int(vals[4] or 0), vals[5]
 
 
 def run_m3(channel, idea, lyrics_mode, lyrics, lyrics_lang, custom_lang, duration, rewrite, quality,
            structure, custom_structure, edit_req, edit_scope, edit_section, edit_occ, constraints, bpm,
            key_scale, meter, custom_meter, caption_lang, caption_words, semantic, manual_profile,
-           stage_cache, seed):
-    return call_filtered(
-        m3.enhance_music3_prompt, music_idea=idea, lyrics_mode=lyrics_mode, lyrics=lyrics,
+           stage_cache, seed, lyric_plan="", arrangement_plan=""):
+    out = call_filtered(
+        M3_NODE, music_idea=idea, lyrics_mode=lyrics_mode, lyrics=lyrics,
         lyrics_language=lyrics_lang, custom_lyrics_language=custom_lang, target_duration_seconds=int(duration),
         rewrite_mode=rewrite, quality_mode=quality, structure_preset=structure, custom_structure=custom_structure,
         lyrics_edit_request=edit_req, lyrics_edit_scope=edit_scope, lyrics_edit_section=edit_section,
@@ -748,28 +877,34 @@ def run_m3(channel, idea, lyrics_mode, lyrics, lyrics_lang, custom_lang, duratio
         key_scale=key_scale, meter=meter, custom_meter=custom_meter, caption_language=caption_lang,
         caption_target_words=int(caption_words), semantic_profile_mode=semantic,
         manual_lyrics_profile=manual_profile, stage_cache=stage_cache, seed=int(seed),
-        **provider_kwargs(channel))
+        lyric_plan=lyric_plan or "", arrangement_plan=arrangement_plan or "", **provider_kwargs(channel))
+    return tuple(out)[:4]
+
+
+M3_NODE = m3.MiniMaxMusic3PromptEnhancer.execute
 
 
 YUE_SKIP = {"api_mode", "ai_workshop_model", "custom_model", "openai_base_url", "recovery_slot", "recovery_action",
             "local_model", "local_context_size", "local_max_tokens", "local_think_mode", "local_reasoning_effort",
             "local_unload_policy", "local_comfy_memory_policy"}
 YUE_FIELDS = [k for k in yue.DEFAULTS if k not in YUE_SKIP]
+YUE_FIELDS += [k for k in ("lyric_plan", "arrangement_plan") if k not in YUE_FIELDS]
 
 
 def run_yue(channel, *values):
     kw = dict(zip(YUE_FIELDS, values))
     for k, v in kw.items():
-        d = yue.DEFAULTS.get(k)
+        d = yue.DEFAULTS.get(k, "")
         if isinstance(d, bool):
             kw[k] = bool(v)
         elif isinstance(d, int):
             kw[k] = int(v or 0)
         elif isinstance(d, float):
             kw[k] = float(v)
-    allowed = set(yue.DEFAULTS) | {"api_key", "lyric_plan", "arrangement_plan", "provider_request_options"}
+    allowed = set(yue.DEFAULTS) | {"api_key", "provider_config"}
     prov = {k: v for k, v in provider_kwargs(channel).items() if k in allowed}
-    return yue.enhance_yue2_prompt(**kw, **prov)
+    out = yue.YuE2MusicPromptEnhancer.execute(**kw, **prov)
+    return tuple(out)[:5]
 
 
 QWI_EDIT = B.load("qwen_image21_edit")
@@ -797,14 +932,15 @@ except Exception as _e:  # noqa: BLE001
     _WARN.append(f"節點沒有 H3 Image 模組（需 1.41+），分頁會隱藏：{_e}")
 
 
-def run_h3i(channel, prompt, task, ratio, custom_ratio, width, height, words, gallery, locked_text, max_corr, seed):
+def run_h3i(channel, prompt, task, ratio, custom_ratio, width, height, words, gallery, locked_text, max_corr, seed,
+            llm_tokens=16384):
     ratio = (custom_ratio or "").strip() or ratio
     refs = gallery_dict(gallery, int(getattr(H3I, "MAX_IMAGES", 16))) if task == H3I_C.EDIT else None
     out = call_filtered(
         H3I.MiniMaxH3ImagePromptEnhancer.execute, prompt=prompt, task_type=task, aspect_ratio=ratio,
         target_words=int(words or 0), reference_images=refs, locked_text=locked_text or "",
         max_corrections=int(max_corr), seed=int(seed or 0), width=int(width or 0), height=int(height or 0),
-        **provider_kwargs(channel))
+        llm_max_tokens=int(llm_tokens), **provider_kwargs(channel))
     vals = list(tuple(out))[:4]
     return vals[0], vals[1], vals[2], vals[3]
 
@@ -822,13 +958,13 @@ except Exception as _e:  # noqa: BLE001
 
 
 def run_moss(channel, prompt, operation, fmt, width, height, lang, gallery, locked_text, max_chars,
-             profile, max_corr, draft_json, seed):
+             profile, max_corr, draft_json, seed, llm_tokens=16384):
     out = call_filtered(
         MOSS.MOSSImagePromptEnhancer.execute, prompt=prompt, operation=operation, output_format=fmt,
         width=int(width), height=int(height), output_language=lang,
         reference_images=gallery_dict(gallery, int(getattr(MOSS, "MAX_IMAGES", 10))), locked_text=locked_text,
         max_output_chars=int(max_chars), authoring_profile=profile, max_corrections=int(max_corr),
-        draft_json=draft_json, seed=int(seed), **provider_kwargs(channel))
+        draft_json=draft_json, seed=int(seed), llm_max_tokens=int(llm_tokens), **provider_kwargs(channel))
     vals = list(tuple(out))[:6]
     return vals[0], int(vals[1]), int(vals[2]), vals[3], vals[4], vals[5]
 
@@ -836,7 +972,7 @@ def run_moss(channel, prompt, operation, fmt, width, height, lang, gallery, lock
 # ═════════════════════════ API 來源管理（設定頁互動）═════════════════════════
 FORM_KEYS = ["name", "type", "base_url", "model", "api_key", "workshop_model", "strata_allow_private",
              "local_model", "local_mmproj", "local_context_size", "local_max_tokens", "local_think_mode",
-             "local_unload_policy"]
+             "local_unload_policy", "local_reasoning_effort", "local_comfy_memory_policy", "local_video_sample_fps", "extra_body"]
 TYPE_HINTS = {
     T_OPENAI: "LM Studio、llama-server、vLLM、NVIDIA（`https://integrate.api.nvidia.com/v1/chat/completions`）等。"
               "Base URL 可含或不含 `/chat/completions`。",
@@ -856,7 +992,8 @@ def type_visibility(t):
     key_label = {T_STRATA: "API Key（選填）", T_SEEDANCE: "API Key（留空讀 SEEDANCE_API_KEY）"}.get(t, "API Key")
     return [gr.update(visible=show["url"], label=url_label), gr.update(visible=show["model"], label=model_label),
             gr.update(visible=show["key"], label=key_label), gr.update(visible=show["wmodel"]),
-            gr.update(visible=show["strata"]), gr.update(visible=show["local"]), TYPE_HINTS.get(t, "")]
+            gr.update(visible=show["strata"]), gr.update(visible=show["local"]),
+            gr.update(visible=t == T_OPENAI), TYPE_HINTS.get(t, "")]
 
 
 def radio_with(options, value):
@@ -892,6 +1029,13 @@ def validate_profile(d):
             errs.append("Base URL 要以 `http://` 或 `https://` 開頭。")
         if not model:
             errs.append("「OpenAI 相容」需要填模型 ID。")
+        extra = (d.get("extra_body") or "").strip()
+        if extra:
+            try:
+                if not isinstance(json.loads(extra), dict):
+                    errs.append("額外請求參數必須是 JSON 物件，例如 `{\"chat_template_kwargs\": {...}}`。")
+            except ValueError as e:
+                errs.append(f"額外請求參數不是有效的 JSON：{e}")
         if "nvidia.com" in url and model and "/" not in model:
             warns.append("NVIDIA 的模型 ID 通常帶廠商前綴，例如 `nvidia/...`、`deepseek-ai/...`。")
     elif t == T_STRATA:
@@ -962,6 +1106,7 @@ def wire_settings(ui):
             return [gr.update(), *[gr.update()] * len(radios), gr.update(), f"❌ 已經有名為「{data['name']}」的來源"]
         for k in ("local_context_size", "local_max_tokens"):
             data[k] = int(data[k])
+        data["local_video_sample_fps"] = float(data["local_video_sample_fps"] or PROFILE_DEFAULTS["local_video_sample_fps"])
         data["strata_allow_private"] = bool(data["strata_allow_private"])
         errs, warns = validate_profile(data)
         if errs:
@@ -1044,12 +1189,17 @@ def wire_settings(ui):
         return f"✅ 連線成功，共 {len(ids)} 個模型：{sample}{found}"
     ui["test"].click(test, form, ui["msg"])
 
-    def check(server, pyfb, mdir):
+    def check(server, pyfb, mdir, sargs):
         CFG.update(llama_server_path=str(server or "").strip().strip('"'), allow_llama_cpp_python=bool(pyfb),
                    models_dir=mdir)
         set_models_dir(mdir)
-        return runtime_report()
-    ui["check"].click(check, [ui["server"], ui["pyfb"], ui["dir"]], ui["rt"])
+        toks, err = parse_server_args(sargs)
+        note = (f"\n\n❌ 額外啟動參數：{err}" if err else
+                f"\n\n額外啟動參數：`{' '.join(toks)}`" if toks else "")
+        return runtime_report() + note
+    ui["check"].click(check, [ui["server"], ui["pyfb"], ui["dir"], ui["args"]], ui["rt"])
+    ui["q4"].click(lambda: QWEN4_SERVER_ARGS, None, ui["args"])
+    ui["clr"].click(lambda: "", None, ui["args"])
 
     def scan(mdir):
         set_models_dir(mdir)
@@ -1057,16 +1207,59 @@ def wire_settings(ui):
         return gr.Radio(choices=m, value=m[0] if m else None), gr.Radio(choices=mp, value=mp[0] if mp else None)
     ui["scan"].click(scan, ui["dir"], [form[7], form[8]])
 
-    def gsave(server, pyfb, mdir, keys, conc):
+    def gsave(server, pyfb, mdir, keys, conc, sargs):
+        _, err = parse_server_args(sargs)
+        if err:
+            return f"❌ 未儲存：llama-server 額外啟動參數 {err}"
         CFG.update(llama_server_path=str(server or "").strip().strip('"'), allow_llama_cpp_python=bool(pyfb),
-                   models_dir=mdir, save_keys=bool(keys), concurrency=int(conc))
+                   models_dir=mdir, save_keys=bool(keys), concurrency=int(conc), llama_server_args=str(sargs or "").strip())
         set_models_dir(mdir)
         save_cfg()
         return f"✓ 已儲存到 `{CONFIG_PATH.name}`（同時執行數需重啟）"
-    ui["gsave"].click(gsave, [ui["server"], ui["pyfb"], ui["dir"], ui["save_keys"], ui["conc"]], ui["gmsg"])
+    ui["gsave"].click(gsave, [ui["server"], ui["pyfb"], ui["dir"], ui["save_keys"], ui["conc"], ui["args"]], ui["gmsg"])
 
 
 # ═════════════════════════ 介面 ═════════════════════════
+def run_audits():
+    common = {"api_key", "api_mode", "openai_base_url", "custom_model", "ai_workshop_model", "local_model",
+              "local_mmproj", "local_context_size", "local_max_tokens", "local_think_mode", "local_reasoning_effort",
+              "local_unload_policy", "local_comfy_memory_policy", "local_video_sample_fps"}
+    audit("MiniMax H3", H3_NODE, common | {
+        "prompt", "task_type", "duration_seconds", "shot_count", "rewrite_mode", "description_word_target",
+        "output_language", "official_skill_profile", "prompt_mode", "reference_template", "case_template",
+        "creative_preset", "director_skill", "quality_mode", "creation_mode", "first_frame", "last_frame",
+        "reference_images", "reference_context", "constraints", "openai_video_urls", "seed", "relay_mode",
+        "relay_event_count", "relay_duration_seconds", "relay_time_ranges", "color_style_config",
+        "creator_style_config", "storyboard_director_config",
+        # 下列需要 ComfyUI 的影片物件或其他節點的輸出，WebUI 不提供
+        "reference_videos", "speech_reference", "character_performance_bible", "performance_director_config",
+        "combat_camera_config", "visual_marker_config"})
+    audit("Music 3", M3_NODE, common | {
+        "music_idea", "lyrics_mode", "lyrics", "lyrics_language", "custom_lyrics_language", "target_duration_seconds",
+        "rewrite_mode", "quality_mode", "structure_preset", "custom_structure", "lyrics_edit_request",
+        "lyrics_edit_scope", "lyrics_edit_section", "lyrics_edit_occurrence", "constraints_and_exclusions",
+        "fixed_bpm", "key_scale", "meter", "custom_meter", "caption_language", "caption_target_words",
+        "semantic_profile_mode", "manual_lyrics_profile", "stage_cache", "seed", "lyric_plan", "arrangement_plan"})
+    audit("Qwen Image 2.1", qwi.QwenImage21PromptEnhancer.execute, common | {
+        "prompt", "input_mode", "reference_images", "max_output_chars", "wh_ratio", "transparent_alpha",
+        "rewrite_profile", "seed"})
+    if MOSS is not None:
+        audit("MOSS Image", MOSS.MOSSImagePromptEnhancer.execute, common | {
+            "prompt", "operation", "output_format", "width", "height", "output_language", "reference_images",
+            "locked_text", "max_output_chars", "authoring_profile", "max_corrections", "draft_json", "seed",
+            "llm_max_tokens"})
+    if H3I is not None:
+        audit("H3 Image", H3I.MiniMaxH3ImagePromptEnhancer.execute, common | {
+            "prompt", "task_type", "aspect_ratio", "target_words", "reference_images", "locked_text",
+            "max_corrections", "llm_max_tokens", "seed", "width", "height"})
+    extra = sorted(set(getattr(yue, "DEFAULTS", {})) - set(YUE_FIELDS) - YUE_SKIP)
+    if extra:
+        _WARN.append(f"YuE2：節點有 WebUI 未對應的參數：{', '.join(extra)}")
+
+
+run_audits()
+
+
 def build_ui():
     CHANNEL_RADIOS.clear()
     CHANNEL_INFOS.clear()
@@ -1114,6 +1307,15 @@ def build_ui():
                             f_think = gr.Radio(thinks, value=_first(thinks, p0["local_think_mode"]), label="思考模式")
                             unloads = _opt(LOCAL_PV, "LOCAL_UNLOAD_POLICIES", [p0["local_unload_policy"]])
                             f_unload = gr.Radio(unloads, value=_first(unloads, p0["local_unload_policy"]), label="卸載策略")
+                            efforts = _opt(LOCAL_PV, "LOCAL_REASONING_OPTIONS", ["low", "medium", "high"])
+                            f_effort = gr.Radio(efforts, value=_first(efforts, p0["local_reasoning_effort"]), label="推理強度")
+                            mems = _opt(LOCAL_RT, "LOCAL_COMFY_MEMORY_POLICIES", [p0["local_comfy_memory_policy"]])
+                            f_mem = gr.Radio(mems, value=_first(mems, p0["local_comfy_memory_policy"]), label="載入前顯存策略")
+                            f_fps = gr.Number(value=float(p0["local_video_sample_fps"]), label="影片取樣率（幀/秒，H3 / Qwen Image）")
+                        f_extra = gr.Code(value=p0.get("extra_body", ""), language="json", lines=3,
+                                          label="額外請求參數 JSON（選填，合併進每次請求；例：Qwen4 關閉思考 "
+                                                '{"chat_template_kwargs": {"reasoning_effort": "off"}}）',
+                                          visible=p0["type"] == T_OPENAI)
                         f_hint = gr.Markdown()
                         with gr.Row():
                             f_save = gr.Button("💾 儲存此來源", variant="primary")
@@ -1123,6 +1325,12 @@ def build_ui():
                 with gr.Accordion("本地 llama.cpp 與全域設定", open=False):
                     s_server = gr.Textbox(label="llama-server 執行檔路徑（例：C:\\llama.cpp\\llama-server.exe，也可填資料夾）",
                                           value=CFG["llama_server_path"])
+                    s_args = gr.Textbox(label="llama-server 額外啟動參數（選填，接在節點的固定參數後面，同名參數以這裡為準）",
+                                        value=CFG.get("llama_server_args", ""),
+                                        placeholder="例：-ot per_layer_token_embd=CPU --fit on")
+                    with gr.Row():
+                        s_q4 = gr.Button("套用 Qwen4-35B-A3B 建議參數", size="sm")
+                        s_clr = gr.Button("清空", size="sm")
                     s_pyfb = gr.Checkbox(value=bool(CFG["allow_llama_cpp_python"]),
                                          label="允許退回 llama-cpp-python（裝壞時會出錯，建議關閉）")
                     s_dir = gr.Textbox(label="模型根目錄（其下的 LLM/ 放 .gguf）", value=CFG["models_dir"])
@@ -1137,11 +1345,12 @@ def build_ui():
                     s_gmsg = gr.Markdown()
 
                 profile_form = [f_name, f_type, f_url, f_model, f_key, f_wmodel, f_strata,
-                                f_lmodel, f_mmproj, f_ctx, f_max, f_think, f_unload]
+                                f_lmodel, f_mmproj, f_ctx, f_max, f_think, f_unload,
+                                f_effort, f_mem, f_fps, f_extra]
                 settings_ui = dict(list=s_list, form=profile_form, vis=[f_url, f_model, f_key, f_wmodel, f_strata,
-                                                                        f_local, f_hint],
+                                                                        f_local, f_extra, f_hint],
                                    new=s_new, dup=s_dup, star=s_star, delete=s_del, info=s_info, save=f_save,
-                                   test=f_test, msg=f_msg, server=s_server, pyfb=s_pyfb, dir=s_dir,
+                                   test=f_test, msg=f_msg, server=s_server, args=s_args, q4=s_q4, clr=s_clr, pyfb=s_pyfb, dir=s_dir,
                                    check=s_check, scan=s_scan, rt=s_rt, save_keys=s_save_keys, conc=s_conc,
                                    gsave=s_gsave, gmsg=s_gmsg)
 
@@ -1154,35 +1363,36 @@ def build_ui():
                         gr.Markdown("### ② 參考資料")
                         ch = channel_radio()
                         prompt = gr.Textbox(label="視頻創意 / 提示詞", lines=3)
-                        task = gr.Radio(H3_TASKS, value=_first(H3_TASKS, prefix="Ref2VA"), label="生成類型")
+                        task = gr.Radio(H3_TASKS, value=ND(H3_DEF, "task_type", H3_TASKS), label="生成類型")
                         with gr.Row():
                             first = gr.Image(type="pil", label="首幀", height=150)
                             last = gr.Image(type="pil", label="尾幀", height=150)
                         gal = gr.Gallery(type="pil", label="參考圖（Ref2VA / Hybrid，最多 9 張，依序為 Picture 1…）",
                                          interactive=True, columns=5, height=170)
                         with gr.Row():
-                            duration = gr.Slider(1, 30, value=10, step=1, label="時長（秒）")
-                            shots = gr.Slider(0, 20, value=0, step=1, label="鏡頭數（0 = AUTO）")
+                            duration = gr.Slider(1, 30, value=ND(H3_DEF, "duration_seconds", fallback=5), step=1, label="目標時長（秒）")
+                        shot_opts = _opt(h3, "SHOT_COUNT_OPTIONS", ["AUTO"])
+                        shots = gr.Radio(shot_opts, value=ND(H3_NODE, "shot_count", shot_opts), label="鏡頭數量")
                         rewrite = gr.Radio(_opt(h3, "REWRITE_MODES", ["strict", "balanced", "creative"]),
-                                           value="balanced", label="改寫模式")
+                                           value=ND(H3_DEF, "rewrite_mode", fallback="balanced"), label="改寫模式")
                         langs = _opt(h3, "OUTPUT_LANGUAGES", ["中文", "English"])
-                        lang = gr.Radio(langs, value=_first(langs, "English"), label="輸出語言")
+                        lang = gr.Radio(langs, value=ND(H3_NODE, "output_language", langs), label="輸出語言")
                         rules = rules_block()
                         with gr.Accordion("進階設定", open=False):
                             words = gr.Number(label="目標長度（0 = 自動，節點 1.40.2 起無上限）", value=0, precision=0, minimum=0)
                             presets = _opt(h3, "CREATIVE_PRESET_OPTIONS", ["AUTO"])
-                            preset = gr.Radio(presets, value=_first(presets, _opt(h3, "AUTO_CREATIVE_PRESET", None)),
+                            preset = gr.Radio(presets, value=ND(H3_NODE, "creative_preset", presets),
                                               label="MiniMax 官方場景 Skill")
                             dirs = _opt(h3, "DIRECTOR_OPTIONS", ["关闭 / Off"])
-                            director = gr.Radio(dirs, value=dirs[0], label="定向創作 Skill")
+                            director = gr.Radio(dirs, value=dirs[0], label="定向創作 Skill（含 1.43 兔子-舞蹈）")
                             quals = _opt(h3, "QUALITY_OPTIONS", ["关闭 / Off"])
-                            quality = gr.Radio(quals, value=_first(quals, prefix="质量纠正"), label="輸出質量流程")
+                            quality = gr.Radio(quals, value=ND(H3_NODE, "quality_mode", quals), label="輸出質量流程")
                             creas = _opt(h3, "CREATION_OPTIONS", ["原有编排 / Original"])
-                            creation = gr.Radio(creas, value=creas[0], label="動作編排")
+                            creation = gr.Radio(creas, value=ND(H3_NODE, "creation_mode", creas), label="動作編排")
                             profs = _opt(h3, "OFFICIAL_SKILL_PROFILES", ["现有兼容（保留中英文）"])
-                            profile = gr.Radio(profs, value=_first(profs, _opt(h3, "COMPAT_SKILL_PROFILE", None)),
+                            profile = gr.Radio(profs, value=ND(H3_NODE, "official_skill_profile", profs),
                                                label="H3 核心 Skill 協議")
-                            pmode = gr.Radio(H3_PROMPT_MODES, value=H3_PROMPT_MODES[0], label="提示詞模式")
+                            pmode = gr.Radio(H3_PROMPT_MODES, value=ND(H3_NODE, "prompt_mode", H3_PROMPT_MODES), label="提示詞模式")
                             ref_template = gr.Textbox(label="參考模板（参考模板融合 時必填）", lines=2)
                             ref_ctx = gr.Textbox(label="參考素材補充（例：<Picture 1>=人物；<Picture 2>=場景）", lines=2)
                             constraints = gr.Textbox(label="硬性要求", lines=2)
@@ -1202,8 +1412,21 @@ def build_ui():
                                                   label="分鏡導演", visible=bool(STORYBOARD_OPTIONS))
                             c_q.change(filter_styles, [c_q, color_sel], color_sel)
                             k_q.change(filter_styles, [k_q, creator_sel], creator_sel)
+                        with gr.Accordion("Prompt Relay 編排", open=False, visible=bool(RELAY_MODES)):
+                            relay_mode = gr.Radio(RELAY_MODES, value=RELAY_MODES[0] if RELAY_MODES else None, label="輸出模式")
+                            with gr.Row():
+                                relay_count = gr.Number(label="Relay 事件數（0 = 自動；不是鏡頭數）", value=0, precision=0)
+                                relay_secs = gr.Number(label="Relay 精確秒數（0 = 沿用目標時長）", value=0)
+                            relay_ranges = gr.Textbox(label="Relay 指定時間（選填，例：0-3,3-6,6-10）")
                         btn = gr.Button("運行提示詞優化", variant="primary", size="lg")
                         out = copy_box(label="enhanced_prompt", lines=20)
+                        with gr.Accordion("Relay 輸出（輸出模式選 Prompt Relay 時才有內容）", open=False, visible=bool(RELAY_MODES)):
+                            r_global = copy_box(label="global_prompt", lines=4)
+                            r_local = copy_box(label="local_prompts", lines=6)
+                            with gr.Row():
+                                r_ranges = gr.Textbox(label="time_ranges")
+                                r_len = gr.Number(label="relay_length", precision=0)
+                            r_rep = code_box(label="relay_report", lines=6)
                         pv, full = request_panel()
                     with gr.Column(scale=4, min_width=360):
                         show_fn, show_outs = showcase_column(tpl, prompt, "h3")
@@ -1214,7 +1437,9 @@ def build_ui():
                 wire(btn, pv, run_h3,
                      [ch, tpl, prompt, task, first, last, gal, duration, shots, rewrite, lang, words, preset,
                       director, quality, creation, profile, pmode, ref_template, ref_ctx, constraints, vurls, seed,
-                      rule_sel, rule_target, color_sel, color_scope, creator_sel, storyboard], [out], full)
+                      rule_sel, rule_target, color_sel, color_scope, creator_sel, storyboard,
+                      relay_mode, relay_count, relay_secs, relay_ranges],
+                     [out, r_global, r_local, r_ranges, r_len, r_rep], full)
 
             # ───────── MiniMax Music 3 ─────────
             with gr.Tab("Music 3"):
@@ -1223,41 +1448,43 @@ def build_ui():
                         ch3 = channel_radio()
                         idea = gr.Textbox(label="音樂想法 / Music idea", lines=3)
                         lmodes = _opt(m3, "LYRICS_MODES", ["AUTO"])
-                        lyrics_mode = gr.Radio(lmodes, value=lmodes[0], label="歌詞模式")
+                        lyrics_mode = gr.Radio(lmodes, value=ND(M3_NODE, "lyrics_mode", lmodes), label="歌詞模式")
                         lyrics = gr.Textbox(label="歌詞（保留／潤色時填寫）", lines=8)
                         llangs = _opt(m3, "LYRICS_LANGUAGES", ["AUTO"])
-                        lyrics_lang = gr.Radio(llangs, value=llangs[0], label="歌詞語言")
+                        lyrics_lang = gr.Radio(llangs, value=ND(M3_NODE, "lyrics_language", llangs), label="歌詞語言")
                         custom_lang = gr.Textbox(label="自訂歌詞語言", visible=True)
                         qms = _opt(m3, "QUALITY_MODES", ["快速"])
-                        quality3 = gr.Radio(qms, value=_first(qms, _opt(m3, "FULL_QUALITY_MODE", None)), label="質量流程")
+                        quality3 = gr.Radio(qms, value=ND(M3_NODE, "quality_mode", qms), label="質量流程")
                         with gr.Row():
                             m_duration = gr.Slider(0, 600, value=0, step=5, label="目標時長（秒，0 = 自動）")
                             bpm = gr.Slider(0, 240, value=0, step=1, label="BPM（0 = 自動）")
                         with gr.Accordion("結構、潤色與進階", open=False):
                             rewrite3 = gr.Radio(["strict", "balanced", "creative"], value="balanced", label="改寫幅度")
                             sps = _opt(m3, "STRUCTURE_PRESETS", ["AUTO"])
-                            structure = gr.Radio(sps, value=sps[0], label="歌曲結構")
+                            structure = gr.Radio(sps, value=ND(M3_NODE, "structure_preset", sps), label="歌曲結構")
                             custom_structure = gr.Textbox(label="自訂結構")
                             edit_req = gr.Textbox(label="潤色要求", lines=2)
                             scopes = _opt(m3, "EDIT_SCOPE_OPTIONS", ["AUTO"])
-                            edit_scope = gr.Radio(scopes, value=scopes[0], label="潤色範圍")
+                            edit_scope = gr.Radio(scopes, value=ND(M3_NODE, "lyrics_edit_scope", scopes), label="潤色範圍")
                             secs = _opt(m3, "EDIT_SECTION_OPTIONS", ["Chorus"])
-                            edit_section = gr.Radio(secs, value=secs[min(1, len(secs) - 1)], label="段落")
+                            edit_section = gr.Radio(secs, value=ND(M3_NODE, "lyrics_edit_section", secs), label="段落")
                             edit_occ = gr.Number(label="第幾次出現（0 = 全部）", value=0, precision=0)
                             constraints3 = gr.Textbox(label="約束與排除", lines=2)
                             key_scale = gr.Textbox(label="調性（例：A minor）")
                             meters = _opt(m3, "METERS", ["AUTO", "4/4", "3/4", "6/8"])
-                            meter = gr.Radio(meters, value=meters[0], label="拍號")
+                            meter = gr.Radio(meters, value=ND(M3_NODE, "meter", meters), label="拍號")
                             custom_meter = gr.Textbox(label="自訂拍號")
                             cls_ = _opt(m3, "CAPTION_LANGUAGES", ["English"])
-                            caption_lang = gr.Radio(cls_, value=cls_[0], label="Caption 語言")
+                            caption_lang = gr.Radio(cls_, value=ND(M3_NODE, "caption_language", cls_), label="Caption 語言")
                             caption_words = gr.Slider(0, 400, value=0, step=10, label="Caption 字數（0 = 自動）")
                             sems = _opt(m3, "SEMANTIC_PROFILE_MODES", ["隐私隔离"])
-                            semantic = gr.Radio(sems, value=sems[0], label="歌詞語意畫像")
+                            semantic = gr.Radio(sems, value=ND(M3_NODE, "semantic_profile_mode", sems), label="歌詞語意畫像")
                             manual_profile = gr.Textbox(label="手動宽泛畫像", lines=2)
                             scs = _opt(m3, "STAGE_CACHE_OPTIONS", ["开启"])
-                            stage_cache = gr.Radio(scs, value=scs[0], label="階段快取")
+                            stage_cache = gr.Radio(scs, value=ND(M3_NODE, "stage_cache", scs), label="階段快取")
                             seed3 = gr.Number(label="seed", value=0, precision=0)
+                            lplan3 = gr.Textbox(label="作詞計劃（可選，可貼獨立作詞規劃器的輸出）", lines=3)
+                            aplan3 = gr.Textbox(label="編曲計劃（可選，可貼獨立編曲規劃器的輸出）", lines=3)
                         btn3 = gr.Button("生成歌詞與音樂描述", variant="primary", size="lg")
                     with gr.Column(scale=1, min_width=420):
                         o_lyrics = copy_box(label="lyrics", lines=14)
@@ -1270,7 +1497,7 @@ def build_ui():
                      [ch3, idea, lyrics_mode, lyrics, lyrics_lang, custom_lang, m_duration, rewrite3, quality3,
                       structure, custom_structure, edit_req, edit_scope, edit_section, edit_occ, constraints3, bpm,
                       key_scale, meter, custom_meter, caption_lang, caption_words, semantic, manual_profile,
-                      stage_cache, seed3], [o_lyrics, o_caption, o_payload, o_report], full3)
+                      stage_cache, seed3, lplan3, aplan3], [o_lyrics, o_caption, o_payload, o_report], full3)
 
             # ───────── YuE2（表單直接由節點的 DEFAULTS 產生，節點新增欄位會自動出現）─────────
             with gr.Tab("YuE2"):
@@ -1291,8 +1518,9 @@ def build_ui():
                           "creativity": "創作幅度", "edit_section": "改詞段名", "edit_occurrence": "第幾次出現",
                           "edit_request": "改詞要求", "abc": "已有 ABC 樂譜", "abc_action": "ABC 處理",
                           "yue2_seed": "YuE2 音樂種子", "song_id": "導出標識", "cfg_scale": "YuE2 CFG（-1=官方）",
-                          "llm_max_tokens": "雲端單次 Token", "abc_source": "未提供樂譜時"}
-                multiline = {"music_idea", "lyrics", "constraints", "edit_request", "abc"}
+                          "llm_max_tokens": "雲端單次 Token", "abc_source": "未提供樂譜時",
+                          "lyric_plan": "作詞計劃（可接獨立作詞規劃器輸出）", "arrangement_plan": "編曲計劃（可接獨立編曲規劃器輸出）"}
+                multiline = {"music_idea", "lyrics", "constraints", "edit_request", "abc", "lyric_plan", "arrangement_plan"}
                 with gr.Row(equal_height=False):
                     with gr.Column(scale=1, min_width=420):
                         ch4 = channel_radio()
@@ -1304,7 +1532,7 @@ def build_ui():
                                 adv = gr.Accordion("進階設定", open=False)
                                 adv.__enter__()
                                 adv_started = True
-                            d = yue.DEFAULTS[name]
+                            d = yue.DEFAULTS.get(name, "")
                             lab = labels.get(name, name)
                             if name in combos and combos[name]:
                                 opts = combos[name]
@@ -1336,15 +1564,15 @@ def build_ui():
                         ch5 = channel_radio()
                         prompt5 = gr.Textbox(label="圖像提示詞 / 編輯要求", lines=4)
                         modes = _opt(qwi, "INPUT_MODES", ["文生图"])
-                        mode5 = gr.Radio(modes, value=modes[0], label="模式")
+                        mode5 = gr.Radio(modes, value=ND(qwi.QwenImage21PromptEnhancer.execute, "input_mode", modes), label="模式")
                         gal5 = gr.Gallery(type="pil", label=f"參考圖（圖像編輯，最多 {qwi.MAX_IMAGES} 張，依序為 <image1>…）",
                                           interactive=True, columns=5, height=200)
                         ratios = _opt(qwi, "RATIO_OPTIONS", ["auto"])
-                        ratio = gr.Radio(ratios, value=ratios[0], label="比例")
+                        ratio = gr.Radio(ratios, value=ND(qwi.QwenImage21PromptEnhancer.execute, "wh_ratio", ratios), label="比例")
                         with gr.Accordion("進階設定", open=False):
                             transparent = gr.Checkbox(label="透明背景 RGBA", value=False)
                             profs5 = _opt(QWI_EDIT, "PROFILE_OPTIONS", ["经典兼容 / Classic"])
-                            profile5 = gr.Radio(profs5, value=profs5[0], label="編輯規則")
+                            profile5 = gr.Radio(profs5, value=ND(qwi.QwenImage21PromptEnhancer.execute, "rewrite_profile", profs5), label="編輯規則")
                             max_chars = gr.Slider(0, int(getattr(qwi, "MAX_PROMPT_CHARS", 12000)), value=0, step=100,
                                                   label="輸出字數上限（0 = 自動）")
                             seed5 = gr.Number(label="seed", value=0, precision=0)
@@ -1380,6 +1608,8 @@ def build_ui():
                                 locked7 = gr.Textbox(label="逐字鎖定畫面文案（畫面上要出現的確切文字）", lines=2)
                                 corr7 = gr.Radio([0, 1], value=1, label="最多追加糾正次數")
                                 seed7 = gr.Number(label="本地種子", value=0, precision=0)
+                                tok7 = gr.Number(label="雲端生成 Token（含思考；本地用 API 來源裡的設定）",
+                                                 value=ND(H3I.MiniMaxH3ImagePromptEnhancer.execute, "llm_max_tokens", fallback=16384), precision=0)
                             btn7 = gr.Button("生成 H3 Image 提示詞", variant="primary", size="lg")
                         with gr.Column(scale=1, min_width=420):
                             i_out = copy_box(label="expanded_prompt（擴寫正文）", lines=16)
@@ -1388,7 +1618,7 @@ def build_ui():
                                 i_json = code_box(label="official_json", lines=10)
                                 i_rep = code_box(label="report_json", lines=10)
                             pv7, full7 = request_panel()
-                    wire(btn7, pv7, run_h3i, [ch7, prompt7, task7, ratio7, cr7, w7, h7, words7, gal7, locked7, corr7, seed7],
+                    wire(btn7, pv7, run_h3i, [ch7, prompt7, task7, ratio7, cr7, w7, h7, words7, gal7, locked7, corr7, seed7, tok7],
                          [i_out, i_ratio, i_json, i_rep], full7)
 
             # ───────── MOSS Image ─────────
@@ -1399,15 +1629,15 @@ def build_ui():
                             ch6 = channel_radio()
                             prompt6 = gr.Textbox(label="創作需求 / Brief", lines=4)
                             ops = [MOSS_C.GENERATE, MOSS_C.COMPILE]
-                            op6 = gr.Radio(ops, value=ops[0], label="處理方式")
+                            op6 = gr.Radio(ops, value=ND(MOSS.MOSSImagePromptEnhancer.execute, "operation", ops), label="處理方式")
                             fmts = list(MOSS_C.FORMATS)
-                            fmt6 = gr.Radio(fmts, value=fmts[0], label="輸出格式（Caption 自然描述 / Layout 空間排版）")
+                            fmt6 = gr.Radio(fmts, value=ND(MOSS.MOSSImagePromptEnhancer.execute, "output_format", fmts), label="輸出格式（Caption 自然描述 / Layout 空間排版）")
                             with gr.Row():
                                 w6 = gr.Number(label="寬（8 的倍數）", value=1024, precision=0)
                                 h6 = gr.Number(label="高（8 的倍數）", value=1024, precision=0)
                             langs6 = list(MOSS_C.LANGUAGES)
-                            lang6 = gr.Radio(langs6, value=langs6[0], label="描述語言")
-                            prof6 = gr.Radio(MOSS_PROFILES, value=MOSS_PROFILES[0] if MOSS_PROFILES else None,
+                            lang6 = gr.Radio(langs6, value=ND(MOSS.MOSSImagePromptEnhancer.execute, "output_language", langs6), label="描述語言")
+                            prof6 = gr.Radio(MOSS_PROFILES, value=ND(MOSS.MOSSImagePromptEnhancer.execute, "authoring_profile", MOSS_PROFILES),
                                              label="強化模式", visible=bool(MOSS_PROFILES))
                             gal6 = gr.Gallery(type="pil", label="參考圖（最多 10 張；只給 LLM 參考，不是 MOSS 原生圖像編輯）",
                                               interactive=True, columns=5, height=170)
@@ -1418,6 +1648,8 @@ def build_ui():
                                 corr6 = gr.Radio([0, 1], value=1, label="最多追加糾正次數")
                                 draft6 = gr.Textbox(label="原始草稿 Draft JSON（處理方式選「仅校验编译」時使用）", lines=4)
                                 seed6 = gr.Number(label="seed", value=0, precision=0)
+                                tok6 = gr.Number(label="雲端生成 Token（含思考；本地用 API 來源裡的設定）",
+                                                 value=ND(MOSS.MOSSImagePromptEnhancer.execute, "llm_max_tokens", fallback=16384), precision=0)
                             btn6 = gr.Button("生成 MOSS 提示詞", variant="primary", size="lg")
                         with gr.Column(scale=1, min_width=420):
                             m_pos = copy_box(label="positive_prompt（接 MOSS 正向提示詞）", lines=14)
@@ -1430,7 +1662,7 @@ def build_ui():
                                 m_rep = code_box(label="report_json", lines=10)
                             pv6, full6 = request_panel()
                     wire(btn6, pv6, run_moss, [ch6, prompt6, op6, fmt6, w6, h6, lang6, gal6, locked6, maxc6, prof6,
-                                                corr6, draft6, seed6], [m_pos, m_w, m_h, m_fmt, m_draft, m_rep], full6)
+                                                corr6, draft6, seed6, tok6], [m_pos, m_w, m_h, m_fmt, m_draft, m_rep], full6)
         wire_settings(settings_ui)
         demo.load(lambda: [*type_visibility(get_profile(CFG["default_profile"])["type"]), list_info()],
                   None, [*settings_ui["vis"], settings_ui["info"]])

@@ -1,4 +1,4 @@
-# T8 Prompt Studio 2026/11/21
+# T8 Prompt Studio 2027/12/07
 
 讓 [comfyui-minimax-h3-prompt-enhancer-T8](https://github.com/T8mars/comfyui-minimax-h3-prompt-enhancer-T8) 節點**脫離 ComfyUI 單獨運行**的 Gradio WebUI。
 
@@ -27,6 +27,7 @@
 - **可同時執行**：各分頁、多個請求同時送出，不會互相排隊（本地 GGUF 例外，見下方說明）。
 - **多組 API 來源**：可存多組來源，每個分頁各自挑選，分頁上會顯示目前這組是 🖥️ 本地、☁️ API 還是 🔗 Strata。
 - **儲存防呆**：來源的類型和欄位對不上時（例如類型是本地 GGUF 卻填了 API 網址）會拒絕儲存並說明原因；舊設定檔中不一致的來源會標示「⚠ 設定不一致」。
+- **與 ComfyUI 節點一致**：各分頁直接呼叫節點的 `execute`，走和 ComfyUI 完全相同的前處理（定向 Skill、風格、Prompt Relay、渠道合併）；所有預設值都從節點讀取，不寫死在 WebUI。節點新增了 WebUI 還沒對應的參數時，啟動時終端機會列出 `[相容]` 提醒。
 - **跟著節點更新**：腳本執行時才從節點資料夾讀取程式碼。節點 `git pull` 後重開即是新版。常數改名或參數刪除時會自動降級，並在終端機提示 `[相容]`，不會整個無法啟動。節點新增的模組（例如 H3 Image、MOSS Image）不存在時，對應分頁會自動隱藏。
 - **H3 三欄介面**：左欄點選 T8 模板（約 300 個，可搜尋）、中欄填參考資料、右欄顯示模板說明與預覽 GIF，以點選清單取代下拉選單。
 - **外掛 MD 規範**：把自己的風格規範 `.md` 放進 `h3_rules/`，勾選後會比照 T8 模板的結構送進 system 訊息，並綁定你的提示詞、自動抽出待填欄位。
@@ -39,7 +40,7 @@
 | 項目 | 說明 |
 |---|---|
 | Python | 3.10 以上（已測試 3.12、3.13） |
-| T8 節點 | 必須先安裝 [comfyui-minimax-h3-prompt-enhancer-T8](https://github.com/T8mars/comfyui-minimax-h3-prompt-enhancer-T8)；已測試 1.42.2 |
+| T8 節點 | 必須先安裝 [comfyui-minimax-h3-prompt-enhancer-T8](https://github.com/T8mars/comfyui-minimax-h3-prompt-enhancer-T8)；已測試 1.45.0 |
 | ComfyUI | **不需要啟動**。節點裝在 `ComfyUI/custom_nodes/` 底下時，本地 GGUF 預設讀取 `ComfyUI/models/LLM` |
 | LLM | 擇一或多組：OpenAI 相容 API（LM Studio、llama-server、vLLM、NVIDIA…）、本地 llama.cpp、Strata、貞貞平價小屋、貞貞的 AI 工坊 |
 
@@ -56,7 +57,7 @@
 
 | 套件 / 程式 | 何時需要 |
 |---|---|
-| `llama-server`（[llama.cpp](https://github.com/ggml-org/llama.cpp/releases)） | 使用「本地 GGUF」來源時。**建議用這個**，在設定頁填入路徑即可 |
+| `llama-server`（[llama.cpp v1.1.1](https://github.com/ggml-org/llama.cpp/releases/tag/v1.1.1) 以上） | 使用「本地 GGUF」來源時。**建議用這個**，在設定頁填入路徑即可 |
 | `llama-cpp-python` | 本地 GGUF 的備援。預設停用，因為 Windows 上常因缺少 `llama.dll` 而無法載入 |
 
 ---
@@ -145,14 +146,42 @@ NVIDIA 的 Base URL 是 `https://integrate.api.nvidia.com/v1/chat/completions`�
 
 H3 的 Ref2VA、Qwen Image 與 H3 Image 的圖像編輯會把參考圖以 base64 送出，請使用支援視覺輸入的模型。
 
+### 自己跑 llama-server 當 API（例：Qwen4-35B-A3B）
+
+節點內建的本地 GGUF 只能用固定的啟動參數。像 Qwen4-35B-A3B 這種需要新版 llama.cpp 和特殊參數的模型，建議自己開 llama-server，再用「OpenAI 相容」來源連過去。
+
+1. 下載 [llama.cpp v1.1.1](https://github.com/ggml-org/llama.cpp/releases/tag/v1.1.1)（build b12977，已包含 Qwen4 支援；Qwen4 至少需要 b12971）。RTX 50 系列選 `llama-…-bin-win-cuda-13.5-x64.zip`，再加上 `cudart-llama-bin-win-cuda-13.5-x64.zip`，兩個解壓到同一個資料夾。執行 `llama-server --version` 確認是 b12977。
+2. 下載模型：`hf download SC117/Qwen4-35B-A3B-abliterated-UD-GGUF --include "UD-Q4_K_M/*" "mmproj-BF16.gguf" --local-dir .`
+3. 啟動（`-m` 指第一個分片，第二個會自動載入；`-ot per_layer_token_embd=CPU` 把 PLE 表放到 CPU，Q4_K_M 才放得進 32 GB 顯存）：
+
+```bat
+llama-server -m UD-Q4_K_M\Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.gguf ^
+  --mmproj mmproj-BF16.gguf -ot per_layer_token_embd=CPU --fit on ^
+  -c 32768 -ctk q8_0 -ctv q8_0 --host 127.0.0.1 --port 8080
+```
+
+| 欄位 | 值 |
+|---|---|
+| Base URL | `http://127.0.0.1:8080/v1/chat/completions` |
+| 模型 ID | 任意（llama-server 只載一個模型），例如 `qwen4` |
+| 額外請求參數 JSON | `{"chat_template_kwargs": {"reasoning_effort": "off"}}`（關閉思考；要思考改 `"high"`，並把生成 Token 調到 12288 以上） |
+
+「額外請求參數 JSON」只在「OpenAI 相容」類型出現，內容會合併進每次送出的請求，也可以用來傳 `top_k`、`min_p` 等 llama-server 支援的參數。
+
 ### 本地 GGUF（節點內建 llama.cpp）
 
-1. 到 [llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) 下載符合你顯卡的版本（NVIDIA 選 CUDA 版），解壓到任一資料夾。
+1. 到 [llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) 下載符合你顯卡的版本（NVIDIA 選 CUDA 版），解壓到任一資料夾。建議用 [v1.1.1](https://github.com/ggml-org/llama.cpp/releases/tag/v1.1.1) 以上；要跑 Qwen4 至少需要 b12971。
 2. 在「本地 llama.cpp 與全域設定」的「llama-server 執行檔路徑」填入 `C:\llama.cpp\llama-server.exe`，或它所在的資料夾。
 3. 按「🔍 檢查本地執行環境」，確認出現「✅ 將使用」。
 4. 把 `.gguf` 模型放進 `ComfyUI/models/LLM/`（或在「模型根目錄」改成其他位置，模型放在其下的 `LLM/`），按「↻ 掃描 GGUF」後選擇模型與 mmproj。
 
+「llama-server 額外啟動參數」會接在節點的固定參數後面；同名參數（例如 `-c`、`-ctk`、`-ngl`、`--fit`）以這裡為準，`-ot` 可以寫多次。模型、mmproj、host、port、api-key 由節點管理，不能覆寫。實際的完整啟動命令會印在終端機（`[T8 WebUI] 啟動 llama-server：…`）。
+
+用內建路線跑 Qwen4-35B-A3B：llama-server 換成 [v1.1.1](https://github.com/ggml-org/llama.cpp/releases/tag/v1.1.1)，按「套用 Qwen4-35B-A3B 建議參數」（`-ot per_layer_token_embd=CPU --fit on`），在 API 來源選第一個分片 `…-00001-of-00002.gguf` 與 `mmproj-BF16.gguf`。「允許退回 llama-cpp-python」保持關閉，節點才會用這個 llama-server。
+
 也可以在節點資料夾執行 `python install_local_qwen.py --runtime`，讓節點自行下載它驗證過的 llama-server，這樣就不用填路徑。
+
+本地來源也可以設定推理強度、載入前顯存策略與影片取樣率，和節點的同名參數一致。
 
 本地 GGUF 類型**不要填 Base URL 和模型 ID**，否則無法儲存。要用 LM Studio 這類已經在跑的服務，請選「OpenAI 相容」。
 
@@ -196,6 +225,10 @@ H3 的 Ref2VA、Qwen Image 與 H3 Image 的圖像編輯會把參考圖以 base64
 4. 按「運行提示詞優化」。
 
 「進階設定」裡的目標長度 0 = 自動，節點 1.40.2 起沒有上限。
+
+「Prompt Relay 編排」把輸出模式切到 Prompt Relay 後，會另外輸出 global_prompt、local_prompts、time_ranges、relay_length 與 relay_report（在輸出下方的「Relay 輸出」）。
+
+定向創作 Skill 會自動列出節點的所有選項，例如 1.43 新增的「兔子-舞蹈 / Dance」。
 
 「視覺風格與分鏡（實驗）」可選色彩風格、創作者風格與分鏡導演，對應節點的同名配置。它們和外掛 MD 規範可以同時使用；兩者衝突時，請在 MD 裡寫明以哪個為準。
 
@@ -297,6 +330,7 @@ Gradio 與新版 Starlette 之間的棄用警告，不影響使用，可以忽�
 
 ## 已知限制
 
+- **需要其他 ComfyUI 節點輸入的參數不提供**：H3 的語音參考、角色表演聖經、表演導演、戰鬥鏡頭、空間標記使用節點預設（關閉）。
 - **不支援上傳影片檔**：節點需要 ComfyUI 的影片物件。H3 的參考影片只能在 OpenAI 相容來源填寫公開 URL。
 - **未包含 Seedance 2.0 分頁**。
 - **共用設定**：所有連線到同一個 WebUI 的人共用同一份來源設定與 API Key，請勿在不信任的網路上使用 `--host 0.0.0.0`。
