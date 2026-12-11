@@ -1,4 +1,4 @@
-# T8 Prompt Studio 2027/12/07
+# T8 Prompt Studio 2026/12/12
 
 讓 [comfyui-minimax-h3-prompt-enhancer-T8](https://github.com/T8mars/comfyui-minimax-h3-prompt-enhancer-T8) 節點**脫離 ComfyUI 單獨運行**的 Gradio WebUI。
 
@@ -12,6 +12,7 @@
 | YuE2 | YuE2 風格、歌詞與 ABC 樂譜 | style、lyrics、abc、請求 JSON、報告 |
 | Qwen Image 2.1 | 文生圖，或 1–10 張圖的圖像編輯提示詞 | rewritten_prompt、wh_ratio、請求 JSON、報告 |
 | H3 Image | MiniMax H3 Image 文生圖，或 1–16 張圖的圖像編輯提示詞（節點 1.41+） | expanded_prompt、aspect_ratio、official_json、報告 |
+| HappyWan | HappyWan 視頻提示詞（文字、參考圖、首尾幀、編輯、延長；超過 45 秒自動分段）（節點 1.46+） | enhanced_prompt、settings、bindings、segments、報告 JSON |
 | MOSS Image | MOSS Image 的 Caption / Layout 提示詞（節點 1.36+） | positive_prompt、width、height、draft_json、報告 |
 
 > [!IMPORTANT]
@@ -40,7 +41,7 @@
 | 項目 | 說明 |
 |---|---|
 | Python | 3.10 以上（已測試 3.12、3.13） |
-| T8 節點 | 必須先安裝 [comfyui-minimax-h3-prompt-enhancer-T8](https://github.com/T8mars/comfyui-minimax-h3-prompt-enhancer-T8)；已測試 1.45.0 |
+| T8 節點 | 必須先安裝 [comfyui-minimax-h3-prompt-enhancer-T8](https://github.com/T8mars/comfyui-minimax-h3-prompt-enhancer-T8)；已測試 1.46.0 |
 | ComfyUI | **不需要啟動**。節點裝在 `ComfyUI/custom_nodes/` 底下時，本地 GGUF 預設讀取 `ComfyUI/models/LLM` |
 | LLM | 擇一或多組：OpenAI 相容 API（LM Studio、llama-server、vLLM、NVIDIA…）、本地 llama.cpp、Strata、貞貞平價小屋、貞貞的 AI 工坊 |
 
@@ -57,7 +58,7 @@
 
 | 套件 / 程式 | 何時需要 |
 |---|---|
-| `llama-server`（[llama.cpp v1.1.1](https://github.com/ggml-org/llama.cpp/releases/) 以上） | 使用「本地 GGUF」來源時。**建議用這個**，在設定頁填入路徑即可 |
+| `llama-server`（[llama.cpp v1.1.1](https://github.com/ggml-org/llama.cpp/releases/tag/v1.1.1) 以上） | 使用「本地 GGUF」來源時。**建議用這個**，在設定頁填入路徑即可 |
 | `llama-cpp-python` | 本地 GGUF 的備援。預設停用，因為 Windows 上常因缺少 `llama.dll` 而無法載入 |
 
 ---
@@ -73,7 +74,11 @@ cd ComfyUI/custom_nodes
 git clone https://github.com/T8mars/comfyui-minimax-h3-prompt-enhancer-T8.git
 ```
 
-### 2. 把本專案的檔案放進節點資料夾
+### 2. 下載本專案
+
+到 [Releases](https://github.com/joinwu2020/T8-Prompt-Studio/releases) 下載最新的 `T8_Prompt_Studio_v….zip`，或直接 clone 本 repo。
+
+### 3. 把本專案的檔案放進節點資料夾
 
 ```text
 comfyui-minimax-h3-prompt-enhancer-T8/
@@ -90,7 +95,7 @@ comfyui-minimax-h3-prompt-enhancer-T8/
 
 這幾個檔案不在 T8 的 repo 裡，所以 `git pull` 更新節點時不會被覆蓋。
 
-### 3. 安裝 Python 函式庫
+### 4. 安裝 Python 函式庫
 
 ```bash
 cd comfyui-minimax-h3-prompt-enhancer-T8
@@ -150,7 +155,7 @@ H3 的 Ref2VA、Qwen Image 與 H3 Image 的圖像編輯會把參考圖以 base64
 
 節點內建的本地 GGUF 只能用固定的啟動參數。像 Qwen4-35B-A3B 這種需要新版 llama.cpp 和特殊參數的模型，建議自己開 llama-server，再用「OpenAI 相容」來源連過去。
 
-1. 下載 [llama.cpp v1.1.1](https://github.com/ggml-org/llama.cpp/releases/)（build b12977，已包含 Qwen4 支援；Qwen4 至少需要 b12971）。RTX 50 系列選 `llama-…-bin-win-cuda-13.5-x64.zip`，再加上 `cudart-llama-bin-win-cuda-13.5-x64.zip`，兩個解壓到同一個資料夾。執行 `llama-server --version` 確認是 b12977。
+1. 下載 [llama.cpp v1.1.1](https://github.com/ggml-org/llama.cpp/releases/tag/v1.1.1)（build b12977，已包含 Qwen4 支援；Qwen4 至少需要 b12971）。RTX 50 系列選 `llama-…-bin-win-cuda-13.5-x64.zip`，再加上 `cudart-llama-bin-win-cuda-13.5-x64.zip`，兩個解壓到同一個資料夾。執行 `llama-server --version` 確認是 b12977。
 2. 下載模型：`hf download SC117/Qwen4-35B-A3B-abliterated-UD-GGUF --include "UD-Q4_K_M/*" "mmproj-BF16.gguf" --local-dir .`
 3. 啟動（`-m` 指第一個分片，第二個會自動載入；`-ot per_layer_token_embd=CPU` 把 PLE 表放到 CPU，Q4_K_M 才放得進 32 GB 顯存）：
 
@@ -170,14 +175,14 @@ llama-server -m UD-Q4_K_M\Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.ggu
 
 ### 本地 GGUF（節點內建 llama.cpp）
 
-1. 到 [llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) 下載符合你顯卡的版本（NVIDIA 選 CUDA 版），解壓到任一資料夾。建議用 [v1.1.1](https://github.com/ggml-org/llama.cpp/releases/) 以上；要跑 Qwen4 至少需要 b12971。
+1. 到 [llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) 下載符合你顯卡的版本（NVIDIA 選 CUDA 版），解壓到任一資料夾。建議用 [v1.1.1](https://github.com/ggml-org/llama.cpp/releases/tag/v1.1.1) 以上；要跑 Qwen4 至少需要 b12971。
 2. 在「本地 llama.cpp 與全域設定」的「llama-server 執行檔路徑」填入 `C:\llama.cpp\llama-server.exe`，或它所在的資料夾。
 3. 按「🔍 檢查本地執行環境」，確認出現「✅ 將使用」。
 4. 把 `.gguf` 模型放進 `ComfyUI/models/LLM/`（或在「模型根目錄」改成其他位置，模型放在其下的 `LLM/`），按「↻ 掃描 GGUF」後選擇模型與 mmproj。
 
 「llama-server 額外啟動參數」會接在節點的固定參數後面；同名參數（例如 `-c`、`-ctk`、`-ngl`、`--fit`）以這裡為準，`-ot` 可以寫多次。模型、mmproj、host、port、api-key 由節點管理，不能覆寫。實際的完整啟動命令會印在終端機（`[T8 WebUI] 啟動 llama-server：…`）。
 
-用內建路線跑 Qwen4-35B-A3B：llama-server 換成 [v1.1.1](https://github.com/ggml-org/llama.cpp/releases/)，按「套用 Qwen4-35B-A3B 建議參數」（`-ot per_layer_token_embd=CPU --fit on`），在 API 來源選第一個分片 `…-00001-of-00002.gguf` 與 `mmproj-BF16.gguf`。「允許退回 llama-cpp-python」保持關閉，節點才會用這個 llama-server。
+用內建路線跑 Qwen4-35B-A3B：llama-server 換成 [v1.1.1](https://github.com/ggml-org/llama.cpp/releases/tag/v1.1.1)，按「套用 Qwen4-35B-A3B 建議參數」（`-ot per_layer_token_embd=CPU --fit on`），在 API 來源選第一個分片 `…-00001-of-00002.gguf` 與 `mmproj-BF16.gguf`。「允許退回 llama-cpp-python」保持關閉，節點才會用這個 llama-server。
 
 也可以在節點資料夾執行 `python install_local_qwen.py --runtime`，讓節點自行下載它驗證過的 llama-server，這樣就不用填路徑。
 
@@ -224,6 +229,8 @@ llama-server -m UD-Q4_K_M\Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.ggu
 3. **中欄**選 API 來源、填寫提示詞、選擇生成類型、上傳首尾幀或參考圖（Ref2VA 最多 9 張，依序對應 `<Picture 1>`、`<Picture 2>`…）。
 4. 按「運行提示詞優化」。
 
+H3 分頁預設為 Ref2VA + English，需要時再切換。
+
 「進階設定」裡的目標長度 0 = 自動，節點 1.40.2 起沒有上限。
 
 「Prompt Relay 編排」把輸出模式切到 Prompt Relay 後，會另外輸出 global_prompt、local_prompts、time_ranges、relay_length 與 relay_report（在輸出下方的「Relay 輸出」）。
@@ -233,6 +240,21 @@ llama-server -m UD-Q4_K_M\Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.ggu
 「視覺風格與分鏡（實驗）」可選色彩風格、創作者風格與分鏡導演，對應節點的同名配置。它們和外掛 MD 規範可以同時使用；兩者衝突時，請在 MD 裡寫明以哪個為準。
 
 預覽 GIF 來自節點的預覽資源。若顯示「找不到預覽 GIF」，請在 ComfyUI 的節點上用「管理 / 更新 T8 動態預覽」下載一次，不影響生成。
+
+### 長片模式（long-video：`||` 分窗）
+
+H3 分頁的「🎬 長片模式」把一鏡到底的長影片（可到 3–5 分鐘以上）拆成 12–15 秒的窗，每窗生成一段提示詞，段與段之間用單獨一行的 `||` 接起來，直接給 tela 的 `--window-frames` 使用。H3 分頁預設為 **Ref2VA（參考生成）+ English**。
+
+| 設定 | 說明 |
+|---|---|
+| 總長 / 每窗秒數 | 依 tela 規則吸附成 `17k+5` 幀（24 fps）。15 秒窗 = 362 f，12 秒窗 = 294 f，重疊 22 f；窗數 = 段數，下方會即時列出每窗時間 |
+| LLM 上下文上限 / 單窗輸出預留 | 每窗是一次獨立請求，前情摘要從最近一窗往回加，加到上下文用完為止，所以總長不受上下文限制 |
+| 分窗節拍 | 選填，每行一窗；行數不夠時最後一行沿用 |
+| `--window-blend` | `warmup:4:5` 接縫最順（只能配 lcm、euler 等 0 歷史取樣器）；講話或多步取樣器用 `pin` |
+
+每窗會帶入：窗號與時間、前情摘要、上一窗結尾狀態（下一窗從這裡接續）、第一窗的 `subject_definitions:`（每窗一字不改，生成後也會強制替換）。輸出包含合併後的提示詞、可下載的 UTF-8 TXT，以及 `tela render … --prompt @檔案` 命令範本。
+
+需要硬切換場景時不要用 `||`（窗的重疊會把硬切融成過場），請改用 tela 的 `--shots`。
 
 ### H3 Image
 
@@ -337,6 +359,17 @@ Gradio 與新版 Starlette 之間的棄用警告，不影響使用，可以忽�
 - **生成品質取決於模型**：T8 節點的規則對大模型最有效，小模型（例如 12B）可能無法完整遵守所有模板錨點與規範。
 
 ---
+
+## 發布新版本（維護者）
+
+推送 `v` 開頭的標籤，GitHub Actions 會自動檢查語法、打包並發布到 Releases：
+
+```bash
+git tag v2026.12.12
+git push origin v2026.12.12
+```
+
+也可以在 Actions 頁選「Release」→「Run workflow」，手動填入標籤。
 
 ## 檔案說明
 

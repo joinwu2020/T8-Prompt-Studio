@@ -1,0 +1,47 @@
+name: Release
+
+# 推送 v* 標籤（例如 v2026.12.12）或在 Actions 頁手動執行時，打包 WebUI 並發布到 Releases
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release 標籤（例如 v2026.12.12）"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 語法檢查
+        run: python -m py_compile t8_webui.py t8_boot.py
+
+      - name: 打包
+        run: |
+          NAME="T8_Prompt_Studio_${TAG}"
+          mkdir -p "dist/${NAME}"
+          cp t8_webui.py t8_boot.py README.md requirements.txt start_t8_webui.bat LICENSE "dist/${NAME}/"
+          cp .gitignore "dist/${NAME}/.gitignore"
+          [ -d examples ] && cp -r examples "dist/${NAME}/"
+          (cd dist && zip -qr "${NAME}.zip" "${NAME}")
+          echo "ASSET=dist/${NAME}.zip" >> "$GITHUB_ENV"
+
+      - name: 發布 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: T8 Prompt Studio ${{ env.TAG }}
+          generate_release_notes: true
+          files: ${{ env.ASSET }}

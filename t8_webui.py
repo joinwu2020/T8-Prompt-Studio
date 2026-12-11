@@ -864,6 +864,133 @@ def run_h3(channel, tpl, prompt, task, first, last, gallery, duration, shots, re
     return vals[0], vals[1], vals[2], vals[3], int(vals[4] or 0), vals[5]
 
 
+# ═════════════════════════ H3 長片（long-video.md：|| 分窗，每窗 12–15 秒）═════════════════════════
+LV_FPS = 24
+LV_OVERLAP = 22
+LV_HEADERS = ("subject_definitions:", "summary:", "retention_analysis:", "detailed_description:",
+              "overall_soundscape:", "non_diegetic_music:", "integrated_multimodal_description:")
+
+
+def snap17(frames, minimum=39):
+    """tela 的幀數規則：17k + 5（k ≥ 2）"""
+    k = max(2, round((float(frames) - 5) / 17))
+    return max(minimum, 17 * k + 5)
+
+
+def lv_plan(total_s, win_s, overlap=LV_OVERLAP):
+    wf = snap17(float(win_s) * LV_FPS)
+    total = snap17(float(total_s) * LV_FPS)
+    stride = wf - overlap                      # 17j+5-22 一定是 17 的倍數，步距不會被吸附改變
+    n = 1 if total <= wf else 1 + -(-(total - wf) // stride)
+    wins = []
+    for i in range(n):
+        start = min(i * stride, max(0, total - wf)) if n > 1 else 0
+        wins.append((start, min(total, start + wf)))
+    return {"total": total, "wf": wf, "stride": stride, "n": n, "wins": wins}
+
+
+def _ts(frames):
+    s = frames / LV_FPS
+    return f"{int(s // 60):02d}:{s % 60:04.1f}"
+
+
+def lv_plan_md(total_s, win_s, ctx, out_tok):
+    p = lv_plan(total_s, win_s)
+    rows = "\n".join(f"| w{i} | {_ts(a)} – {_ts(b)} | {b - a} f |" for i, (a, b) in enumerate(p["wins"]))
+    mem = max(0, int(ctx) - int(out_tok) - 6000)
+    return (f"**總長** {p['total']} f（{p['total'] / LV_FPS:.1f} 秒）・**窗長** {p['wf']} f（{p['wf'] / LV_FPS:.1f} 秒）・"
+            f"**重疊** {LV_OVERLAP} f・**步距** {p['stride']} f → **{p['n']} 窗 = {p['n']} 段 `||`，{p['n']} 次 LLM 請求**\n\n"
+            f"上下文 {int(ctx)} tokens − 單窗輸出 {int(out_tok)} − 系統提示詞約 6000 ≈ **前情記憶可用約 {mem} tokens**"
+            f"（超過時自動只保留最近的幾窗摘要，所以總長不受上下文限制）\n\n| 窗 | 時間 | 幀數 |\n|---|---|---|\n{rows}")
+
+
+def lv_sections(text):
+    """把一段 H3 提示詞拆成 {標題: 內容}"""
+    text = re.sub(r"^```\w*\s*|\s*```$", "", (text or "").strip())
+    pat = re.compile(r"^(%s)\s*$" % "|".join(re.escape(h) for h in LV_HEADERS), re.M)
+    parts, out = pat.split(text), {}
+    for i in range(1, len(parts) - 1, 2):
+        out[parts[i]] = parts[i + 1].strip()
+    return out, text
+
+
+def lv_join_segment(text, subject_defs):
+    """每段的 subject_definitions 一律換成第一段的版本（long-video.md：每段一字不改）"""
+    secs, clean = lv_sections(text)
+    if not subject_defs or "subject_definitions:" not in secs:
+        return clean
+    return re.sub(r"(^subject_definitions:\s*\n)(.*?)(?=^summary:\s*$)", lambda m: m.group(1) + subject_defs + "\n\n",
+                  clean, count=1, flags=re.M | re.S)
+
+
+def _tok(text):
+    """粗估 token：中日韓字約 1 token，其他約 4 字元 1 token"""
+    cjk = len(re.findall(r"[　-鿿가-힯]", text or ""))
+    return cjk + (len(text or "") - cjk) // 4
+
+
+def run_h3_long(channel, tpl, prompt, task, first, last, gallery, rewrite, lang, words, preset, director,
+                quality, creation, profile, prompt_mode, ref_template, ref_ctx, constraints, video_urls, seed,
+                rule_names, rule_target, color_sel, color_scope, creator_sel, storyboard,
+                total_s, win_s, beats, ctx, out_tok, blend):
+    p = lv_plan(total_s, win_s)
+    beat_list = [b.strip() for b in (beats or "").splitlines() if b.strip()]
+    segs, summaries, subject_defs, last_tail = [], [], "", ""
+    for i, (a, b) in enumerate(p["wins"]):
+        beat = beat_list[min(i, len(beat_list) - 1)] if beat_list else ""
+        memory, budget = [], max(0, int(ctx) - int(out_tok) - 6000 - _tok(prompt) - _tok(subject_defs) - 800)
+        for j in range(len(summaries) - 1, -1, -1):          # 從最近一窗往回加，加到上下文用完為止
+            line = f"w{j} ({_ts(p['wins'][j][0])}–{_ts(p['wins'][j][1])}): {summaries[j]}"
+            if _tok(line) > budget:
+                break
+            memory.insert(0, line)
+            budget -= _tok(line)
+        ctx_lines = [
+            f"[LONG VIDEO — context window w{i} of w0..w{p['n'] - 1}] This prompt is ONE window of a continuous single-take "
+            f"video rendered with tela --window-frames {p['wf']} --window-overlap {LV_OVERLAP}. Write only this window: "
+            f"{p['wf'] / LV_FPS:.1f} seconds (global {_ts(a)}–{_ts(b)} of {_ts(p['total'])}), 3–5 causal action beats, "
+            f"no resolution or aspect ratio, no hard cuts to another scene.",
+        ]
+        if beat:
+            ctx_lines.append(f"Beat for this window: {beat}")
+        if memory:
+            ctx_lines.append("Story so far (earlier windows, oldest first):\n" + "\n".join(memory))
+        if last_tail:
+            ctx_lines.append("The previous window ended in this exact state; start this window from it "
+                             "(pose, position, props, camera distance):\n" + last_tail)
+        if i < p["n"] - 1:
+            ctx_lines.append("End this window on a calm, stable state (not the peak of an action) so the 22-frame overlap blends cleanly.")
+        else:
+            ctx_lines.append("This is the final window: bring the action to a natural ending.")
+        hard = constraints or ""
+        if subject_defs:
+            hard = (hard + "\n\n" if hard else "") + ("Copy this subject_definitions block verbatim, character for character, "
+                                                      "and list every subject even if absent in this window:\n" + subject_defs)
+        out = run_h3(channel, tpl, f"{prompt}\n\n" + "\n\n".join(ctx_lines), task, first, last, gallery,
+                     max(1, round(p["wf"] / LV_FPS)), _opt(h3, "AUTO_SHOT_COUNT", "AUTO"), rewrite, lang, words,
+                     preset, director, quality, creation, profile, prompt_mode, ref_template, ref_ctx, hard,
+                     video_urls, int(seed or 0) + i, rule_names, rule_target, color_sel, color_scope, creator_sel,
+                     storyboard)
+        text = out[0] if isinstance(out, (tuple, list)) else out
+        secs, clean = lv_sections(text)
+        if i == 0:
+            subject_defs = secs.get("subject_definitions:", "")
+        segs.append(lv_join_segment(clean, subject_defs))
+        summaries.append((secs.get("summary:") or secs.get("integrated_multimodal_description:", "")[:400]).replace("\n", " "))
+        desc = secs.get("detailed_description:") or secs.get("integrated_multimodal_description:") or clean
+        last_tail = " ".join(re.split(r"(?<=[.!?。！？])\s+", desc.strip())[-2:])
+    combined = "\n||\n".join(segs)
+    fd, path = tempfile.mkstemp(prefix="h3_long_", suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+        f.write(combined)
+    cmd = (f"tela render --checkpoint <checkpoint> --spark on --frames {p['total']} --audio generate \\\n"
+           f"  --window-frames {p['wf']} --window-overlap {LV_OVERLAP} --window-blend {blend} --window-rope local \\\n"
+           f"  --ref <角色圖>:0.92mp --prompt @{Path(path).name} -o long_{p['total']}f.mp4")
+    if blend.startswith(("warmup", "average")):
+        cmd += "\n# warmup / average 只能配 0 歷史取樣器（lcm、euler、euler_ancestral、res_2s、piflow）；多步取樣器請改 --window-blend pin"
+    return combined, cmd, path
+
+
 def run_m3(channel, idea, lyrics_mode, lyrics, lyrics_lang, custom_lang, duration, rewrite, quality,
            structure, custom_structure, edit_req, edit_scope, edit_section, edit_occ, constraints, bpm,
            key_scale, meter, custom_meter, caption_lang, caption_words, semantic, manual_profile,
@@ -943,6 +1070,31 @@ def run_h3i(channel, prompt, task, ratio, custom_ratio, width, height, words, ga
         llm_max_tokens=int(llm_tokens), **provider_kwargs(channel))
     vals = list(tuple(out))[:4]
     return vals[0], vals[1], vals[2], vals[3]
+
+
+# ═════════════════════════ HappyWan（節點 1.46+）═════════════════════════
+try:
+    HW = B.load("happywan")
+    HW_TASKS = list(HW.TASKS)
+except Exception as _e:  # noqa: BLE001
+    HW, HW_TASKS = None, []
+    _WARN.append(f"節點沒有 HappyWan 模組（需 1.46+），分頁會隱藏：{_e}")
+
+
+def run_hw(channel, prompt, task, model, duration, part, lang, director_profile, first, last, gallery,
+           ratio, resolution, shot_count, rewrite, target_chars, constraints, ref_ctx, quality, seed):
+    imgs = [to_array(x) for x in (gallery or [])][:50]
+    refs = {f"image{i + 1}": a for i, a in enumerate(a for a in imgs if a is not None)} or None
+    out = call_filtered(
+        HW.HappyWanPromptEnhancer.execute, prompt=prompt, task_type=task, target_model=model,
+        duration_seconds=int(duration), active_part=int(part), output_language=lang,
+        director_profile=director_profile, first_frame=to_array(first), last_frame=to_array(last),
+        reference_images=refs, ratio=ratio, resolution=resolution, shot_count=int(shot_count),
+        rewrite_mode=rewrite, target_chars=int(target_chars), constraints=constraints or "",
+        reference_context=ref_ctx or "", quality_mode=quality, seed=int(seed or 0),
+        **provider_kwargs(channel))
+    vals = list(tuple(out)) + [""] * 5
+    return tuple(vals[:5])
 
 
 # ═════════════════════════ MOSS Image（節點 1.36+）═════════════════════════
@@ -1264,7 +1416,7 @@ def build_ui():
     CHANNEL_RADIOS.clear()
     CHANNEL_INFOS.clear()
     with gr.Blocks(title="T8 Prompt Studio", **({} if _GR6 else {"css": CSS})) as demo:
-        gr.Markdown("## T8 Prompt Studio　·　H3 / Music 3 / YuE2 / Qwen Image 2.1 / H3 Image / MOSS Image")
+        gr.Markdown("## T8 Prompt Studio　·　H3 / Music 3 / YuE2 / Qwen Image 2.1 / H3 Image / HappyWan / MOSS Image")
         with gr.Tabs():
             # ───────── ⚙ API 來源 ─────────
             with gr.Tab("⚙ API 來源"):
@@ -1363,7 +1515,7 @@ def build_ui():
                         gr.Markdown("### ② 參考資料")
                         ch = channel_radio()
                         prompt = gr.Textbox(label="視頻創意 / 提示詞", lines=3)
-                        task = gr.Radio(H3_TASKS, value=ND(H3_DEF, "task_type", H3_TASKS), label="生成類型")
+                        task = gr.Radio(H3_TASKS, value=_first(H3_TASKS, prefix="Ref2VA"), label="生成類型")
                         with gr.Row():
                             first = gr.Image(type="pil", label="首幀", height=150)
                             last = gr.Image(type="pil", label="尾幀", height=150)
@@ -1376,7 +1528,7 @@ def build_ui():
                         rewrite = gr.Radio(_opt(h3, "REWRITE_MODES", ["strict", "balanced", "creative"]),
                                            value=ND(H3_DEF, "rewrite_mode", fallback="balanced"), label="改寫模式")
                         langs = _opt(h3, "OUTPUT_LANGUAGES", ["中文", "English"])
-                        lang = gr.Radio(langs, value=ND(H3_NODE, "output_language", langs), label="輸出語言")
+                        lang = gr.Radio(langs, value=_first(langs, "English"), label="輸出語言")
                         rules = rules_block()
                         with gr.Accordion("進階設定", open=False):
                             words = gr.Number(label="目標長度（0 = 自動，節點 1.40.2 起無上限）", value=0, precision=0, minimum=0)
@@ -1418,6 +1570,27 @@ def build_ui():
                                 relay_count = gr.Number(label="Relay 事件數（0 = 自動；不是鏡頭數）", value=0, precision=0)
                                 relay_secs = gr.Number(label="Relay 精確秒數（0 = 沿用目標時長）", value=0)
                             relay_ranges = gr.Textbox(label="Relay 指定時間（選填，例：0-3,3-6,6-10）")
+                        with gr.Accordion("🎬 長片模式（long-video：|| 分窗，每窗 12–15 秒，可到 3–5 分鐘以上）", open=False):
+                            gr.Markdown("一窗一次 LLM 請求，依序生成並帶入前情與上一窗結尾狀態；第一窗的 `subject_definitions:` "
+                                        "會一字不改套到每一窗，最後用單獨一行的 `||` 接起來。**一鏡到底**用這裡；要硬切換場景請改用 `--shots`。")
+                            with gr.Row():
+                                lv_total = gr.Number(label="總長（秒）", value=60, minimum=16, precision=1)
+                                lv_win = gr.Slider(12, 15, value=15, step=1, label="每窗秒數（12–15）")
+                            with gr.Row():
+                                lv_ctx = gr.Number(label="LLM 上下文上限（tokens）", value=32768, precision=0)
+                                lv_out = gr.Number(label="單窗輸出預留（tokens）", value=4096, precision=0)
+                            lv_blend = gr.Radio(["warmup:4:5", "pin", "average"], value="warmup:4:5",
+                                                label="--window-blend（warmup 接縫最順；講話 / 多步取樣器用 pin）")
+                            lv_beats = gr.Textbox(label="分窗節拍（選填，每行一窗；行數不夠時最後一行沿用）", lines=4)
+                            lv_info = gr.Markdown(lv_plan_md(60, 15, 32768, 4096))
+                            with gr.Row():
+                                lv_btn = gr.Button("生成長片分窗提示詞", variant="primary")
+                                lv_pv = gr.Button("👁 預覽第一窗請求")
+                            lv_outbox = copy_box(label="長片提示詞（段與段之間是單獨一行的 ||）", lines=20)
+                            lv_cmd = code_box(label="tela 命令（提示詞以 UTF-8 TXT 傳入 --prompt @檔案）", lines=4)
+                            lv_file = gr.File(label="下載提示詞 TXT（UTF-8）")
+                            for c in (lv_total, lv_win, lv_ctx, lv_out):
+                                c.change(lv_plan_md, [lv_total, lv_win, lv_ctx, lv_out], lv_info)
                         btn = gr.Button("運行提示詞優化", variant="primary", size="lg")
                         out = copy_box(label="enhanced_prompt", lines=20)
                         with gr.Accordion("Relay 輸出（輸出模式選 Prompt Relay 時才有內容）", open=False, visible=bool(RELAY_MODES)):
@@ -1440,6 +1613,12 @@ def build_ui():
                       rule_sel, rule_target, color_sel, color_scope, creator_sel, storyboard,
                       relay_mode, relay_count, relay_secs, relay_ranges],
                      [out, r_global, r_local, r_ranges, r_len, r_rep], full)
+                wire(lv_btn, lv_pv, run_h3_long,
+                     [ch, tpl, prompt, task, first, last, gal, rewrite, lang, words, preset,
+                      director, quality, creation, profile, pmode, ref_template, ref_ctx, constraints, vurls, seed,
+                      rule_sel, rule_target, color_sel, color_scope, creator_sel, storyboard,
+                      lv_total, lv_win, lv_beats, lv_ctx, lv_out, lv_blend],
+                     [lv_outbox, lv_cmd, lv_file], full)
 
             # ───────── MiniMax Music 3 ─────────
             with gr.Tab("Music 3"):
@@ -1620,6 +1799,51 @@ def build_ui():
                             pv7, full7 = request_panel()
                     wire(btn7, pv7, run_h3i, [ch7, prompt7, task7, ratio7, cr7, w7, h7, words7, gal7, locked7, corr7, seed7, tok7],
                          [i_out, i_ratio, i_json, i_rep], full7)
+
+            # ───────── HappyWan ─────────
+            with gr.Tab("HappyWan", visible=HW is not None):
+                if HW is not None:
+                    with gr.Row(equal_height=False):
+                        with gr.Column(scale=1, min_width=420):
+                            ch8 = channel_radio()
+                            prompt8 = gr.Textbox(label="創意 / 編輯指令", lines=4)
+                            task8 = gr.Radio(HW_TASKS, value=HW_TASKS[0], label="任務")
+                            with gr.Row():
+                                model8 = gr.Radio(["happywan", "happywan-prime"], value="happywan", label="視頻模型")
+                                lang8 = gr.Radio(["English", "中文"], value="English", label="輸出語言")
+                            with gr.Row():
+                                dur8 = gr.Number(label="總秒數（-1 自動；超過 45 秒自動分段）", value=5, precision=0)
+                                part8 = gr.Number(label="輸出第幾段", value=1, precision=0, minimum=1)
+                            dprof8 = gr.Radio(["basic", "local_drama", "clay"], value="basic", label="導演方案")
+                            with gr.Row():
+                                first8 = gr.Image(type="pil", label="首幀", height=140)
+                                last8 = gr.Image(type="pil", label="尾幀", height=140)
+                            gal8 = gr.Gallery(type="pil", label="參考圖（最多 50 張，依序 image1…）", interactive=True,
+                                              columns=6, height=160)
+                            with gr.Accordion("進階設定", open=False):
+                                with gr.Row():
+                                    ratio8 = gr.Radio(["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"], value="adaptive", label="畫幅")
+                                    res8 = gr.Radio(["720P", "1080P", "480P"], value="720P", label="解析度")
+                                with gr.Row():
+                                    shot8 = gr.Number(label="每段鏡數（0 自動）", value=0, precision=0)
+                                    chars8 = gr.Number(label="每段目標字元（0 自動）", value=0, precision=0)
+                                rw8 = gr.Radio(["balanced", "strict", "creative"], value="balanced", label="改寫力度")
+                                q8 = gr.Radio(["check", "off", "repair"], value="check", label="質量流程")
+                                cons8 = gr.Textbox(label="硬約束", lines=2)
+                                ctx8 = gr.Textbox(label="素材與角色說明", lines=2)
+                                seed8 = gr.Number(label="寫詞種子", value=0, precision=0)
+                            btn8 = gr.Button("生成 HappyWan 提示詞", variant="primary", size="lg")
+                        with gr.Column(scale=1, min_width=420):
+                            w_out = copy_box(label="enhanced_prompt", lines=16)
+                            with gr.Accordion("設定 / 綁定 / 分段 / 報告 JSON", open=False):
+                                w_set = code_box(label="generation_settings_json", lines=6)
+                                w_bind = code_box(label="media_bindings_json", lines=6)
+                                w_seg = code_box(label="segments_json", lines=8)
+                                w_rep = code_box(label="enhancement_report_json", lines=8)
+                            pv8, full8 = request_panel()
+                    wire(btn8, pv8, run_hw, [ch8, prompt8, task8, model8, dur8, part8, lang8, dprof8, first8, last8, gal8,
+                                             ratio8, res8, shot8, rw8, chars8, cons8, ctx8, q8, seed8],
+                         [w_out, w_set, w_bind, w_seg, w_rep], full8)
 
             # ───────── MOSS Image ─────────
             with gr.Tab("MOSS Image", visible=MOSS is not None):
