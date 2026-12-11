@@ -76,7 +76,9 @@ git clone https://github.com/T8mars/comfyui-minimax-h3-prompt-enhancer-T8.git
 
 ### 2. 下載本專案
 
-到 [Releases](https://github.com/joinwu2020/T8-Prompt-Studio/releases) 下載最新的 `T8_Prompt_Studio_v….zip`，或直接 clone 本 repo。
+到 [Releases](https://github.com/joinwu2020/T8-Prompt-Studio/releases) 下載最新的 `T8_Prompt_Studio_v….zip`。zip 裡只有要放進節點資料夾的檔案，可以整包解壓到節點資料夾。
+
+不要把本 repo 整個 clone 進節點資料夾，也不要複製本 repo 的 `README.md` 和 `.gitignore`（原因見下方）。
 
 ### 3. 把本專案的檔案放進節點資料夾
 
@@ -88,18 +90,40 @@ comfyui-minimax-h3-prompt-enhancer-T8/
 ├─ t8_webui.py           ← 本專案
 ├─ t8_boot.py            ← 本專案
 ├─ start_t8_webui.bat    ← 本專案（Windows 雙擊啟動）
-└─ requirements.txt      ← 本專案
+└─ requirements-webui.txt ← 本專案
 ```
 
 必須放在節點資料夾內。腳本會以自己所在的位置當作節點資料夾，**不需要設定任何路徑**。
 
-這幾個檔案不在 T8 的 repo 裡，所以 `git pull` 更新節點時不會被覆蓋。
+這四個檔案不在 T8 的 repo 裡，所以不會影響 `git pull` 更新節點，節點更新也不會覆蓋它們。
+
+> [!WARNING]
+> **只放這四個檔案。** T8 節點本身就有 `README.md` 和 `.gitignore`（由 git 追蹤）。若用本專案的同名檔覆蓋，之後 `git pull` 會出現
+> `Your local changes to the following files would be overwritten by merge` 而無法更新節點。
+>
+> 已經覆蓋的話，在節點資料夾執行下面這行還原，再 `git pull`：
+>
+> ```bash
+> git checkout -- README.md .gitignore
+> ```
+
+想讓 `git status` 不顯示這幾個檔案與本機設定，請寫進節點的 `.git/info/exclude`（只影響本機，不會改到節點的 `.gitignore`）：
+
+```text
+t8_webui.py
+t8_boot.py
+start_t8_webui.bat
+requirements-webui.txt
+T8_Prompt_Studio_README.md
+.t8_webui.local.json
+h3_rules/
+```
 
 ### 4. 安裝 Python 函式庫
 
 ```bash
 cd comfyui-minimax-h3-prompt-enhancer-T8
-python -m pip install -r requirements.txt
+python -m pip install -r requirements-webui.txt
 ```
 
 建議使用獨立的虛擬環境：
@@ -108,7 +132,7 @@ python -m pip install -r requirements.txt
 python -m venv .venv
 .venv\Scripts\activate          # Windows
 # source .venv/bin/activate     # macOS / Linux
-python -m pip install -r requirements.txt
+python -m pip install -r requirements-webui.txt
 ```
 
 > [!NOTE]
@@ -214,7 +238,7 @@ llama-server -m UD-Q4_K_M\Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.ggu
 
 ### 設定檔
 
-設定存在節點資料夾的 `.t8_webui.local.json`。勾選「把 API Key 存進設定檔」時，**Key 會以明文保存**；不勾選則每次啟動需重新輸入。本專案的 `.gitignore` 已排除這個檔案。**分享設定檔或回報問題前，請先清空 `api_key`。**
+設定存在節點資料夾的 `.t8_webui.local.json`。勾選「把 API Key 存進設定檔」時，**Key 會以明文保存**；不勾選則每次啟動需重新輸入。請照上方「安裝」把它加進節點的 `.git/info/exclude`，避免不小心提交。**分享設定檔或回報問題前，請先清空 `api_key`。**
 
 舊版的單一渠道設定會在啟動時自動轉成來源清單。
 
@@ -378,8 +402,8 @@ git push origin v2026.12.12
 | `t8_webui.py` | WebUI 主程式：介面、API 來源、並行、請求攔截、MD 規範 |
 | `t8_boot.py` | 啟動層：提供 ComfyUI 模組替身，以套件方式載入節點模組（不執行節點的 `__init__.py`，不註冊 ComfyUI 節點） |
 | `start_t8_webui.bat` | Windows 雙擊啟動 |
-| `requirements.txt` | Python 依賴 |
-| `.gitignore` | 排除含 API Key 的本機設定檔 |
+| `requirements-webui.txt` | Python 依賴（取這個名字是為了不和節點日後可能新增的 `requirements.txt` 衝突） |
+| `.gitignore` | 只給本 repo 用，**不要**複製到節點資料夾 |
 
 ---
 

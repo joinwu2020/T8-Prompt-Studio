@@ -32,10 +32,11 @@ jobs:
         run: |
           NAME="T8_Prompt_Studio_${TAG}"
           mkdir -p "dist/${NAME}"
-          cp t8_webui.py t8_boot.py README.md requirements.txt start_t8_webui.bat LICENSE "dist/${NAME}/"
-          cp .gitignore "dist/${NAME}/.gitignore"
-          [ -d examples ] && cp -r examples "dist/${NAME}/"
-          (cd dist && zip -qr "${NAME}.zip" "${NAME}")
+          # 只打包要放進節點資料夾的檔案；不放 README.md / .gitignore，避免覆蓋節點本身由 git 追蹤的同名檔
+          cp t8_webui.py t8_boot.py start_t8_webui.bat requirements-webui.txt "dist/${NAME}/"
+          cp README.md "dist/${NAME}/T8_Prompt_Studio_README.md"
+          cp LICENSE "dist/${NAME}/T8_Prompt_Studio_LICENSE"
+          (cd "dist/${NAME}" && zip -q "../${NAME}.zip" *)
           echo "ASSET=dist/${NAME}.zip" >> "$GITHUB_ENV"
 
       - name: 發布 Release
