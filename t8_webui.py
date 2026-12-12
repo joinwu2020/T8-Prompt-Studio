@@ -843,7 +843,24 @@ except Exception as _e:  # noqa: BLE001
 def run_h3(channel, tpl, prompt, task, first, last, gallery, duration, shots, rewrite, lang, words,
            preset, director, quality, creation, profile, prompt_mode, ref_template, ref_ctx, constraints,
            video_urls, seed, rule_names, rule_target, color_sel=None, color_scope=None, creator_sel=None,
-           storyboard=None, relay_mode=None, relay_count=0, relay_secs=0, relay_ranges=""):
+           storyboard=None, relay_mode=None, relay_count=0, relay_secs=0, relay_ranges="", lv_on=False, lv_win=15):
+    """勾選「tela 長片分段」且時長超過一窗時，改成逐窗生成再用 || 接起來；其餘與一般生成相同"""
+    if lv_on and lv_plan(duration, lv_win)["n"] > 1:
+        text = run_h3_long(channel, tpl, prompt, task, first, last, gallery, rewrite, lang, words, preset, director,
+                           quality, creation, profile, prompt_mode, ref_template, ref_ctx, constraints, video_urls,
+                           seed, rule_names, rule_target, color_sel, color_scope, creator_sel, storyboard,
+                           duration, lv_win)
+        return text, "", "", "", 0, ""
+    return _h3_once(channel, tpl, prompt, task, first, last, gallery, duration, shots, rewrite, lang, words,
+                    preset, director, quality, creation, profile, prompt_mode, ref_template, ref_ctx, constraints,
+                    video_urls, seed, rule_names, rule_target, color_sel, color_scope, creator_sel, storyboard,
+                    relay_mode, relay_count, relay_secs, relay_ranges)
+
+
+def _h3_once(channel, tpl, prompt, task, first, last, gallery, duration, shots, rewrite, lang, words,
+             preset, director, quality, creation, profile, prompt_mode, ref_template, ref_ctx, constraints,
+             video_urls, seed, rule_names, rule_target, color_sel=None, color_scope=None, creator_sel=None,
+             storyboard=None, relay_mode=None, relay_count=0, relay_secs=0, relay_ranges=""):
     """直接呼叫 ComfyUI 節點的 execute，與節點走完全相同的前處理（Skill、風格、Relay、渠道合併）"""
     constraints, ref_template, prompt_mode = apply_rules(
         rule_names, rule_target, "h3", constraints, ref_template, prompt_mode, H3_PROMPT_MODES)
@@ -894,16 +911,6 @@ def _ts(frames):
     return f"{int(s // 60):02d}:{s % 60:04.1f}"
 
 
-def lv_plan_md(total_s, win_s, ctx, out_tok):
-    p = lv_plan(total_s, win_s)
-    rows = "\n".join(f"| w{i} | {_ts(a)} – {_ts(b)} | {b - a} f |" for i, (a, b) in enumerate(p["wins"]))
-    mem = max(0, int(ctx) - int(out_tok) - 6000)
-    return (f"**總長** {p['total']} f（{p['total'] / LV_FPS:.1f} 秒）・**窗長** {p['wf']} f（{p['wf'] / LV_FPS:.1f} 秒）・"
-            f"**重疊** {LV_OVERLAP} f・**步距** {p['stride']} f → **{p['n']} 窗 = {p['n']} 段 `||`，{p['n']} 次 LLM 請求**\n\n"
-            f"上下文 {int(ctx)} tokens − 單窗輸出 {int(out_tok)} − 系統提示詞約 6000 ≈ **前情記憶可用約 {mem} tokens**"
-            f"（超過時自動只保留最近的幾窗摘要，所以總長不受上下文限制）\n\n| 窗 | 時間 | 幀數 |\n|---|---|---|\n{rows}")
-
-
 def lv_sections(text):
     """把一段 H3 提示詞拆成 {標題: 內容}"""
     text = re.sub(r"^```\w*\s*|\s*```$", "", (text or "").strip())
@@ -931,25 +938,29 @@ def _tok(text):
 
 def run_h3_long(channel, tpl, prompt, task, first, last, gallery, rewrite, lang, words, preset, director,
                 quality, creation, profile, prompt_mode, ref_template, ref_ctx, constraints, video_urls, seed,
-                rule_names, rule_target, color_sel, color_scope, creator_sel, storyboard,
-                total_s, win_s, beats, ctx, out_tok, blend):
+                rule_names, rule_target, color_sel, color_scope, creator_sel, storyboard, total_s, win_s):
     p = lv_plan(total_s, win_s)
-    beat_list = [b.strip() for b in (beats or "").splitlines() if b.strip()]
+    prof = get_profile(channel)
+    ctx = int(prof.get("local_context_size") or 32768) if prof["type"] == T_LOCAL else 32768
+    out_tok = 4096
+    beat_list = []
     segs, summaries, subject_defs, last_tail = [], [], "", ""
     for i, (a, b) in enumerate(p["wins"]):
         beat = beat_list[min(i, len(beat_list) - 1)] if beat_list else ""
         memory, budget = [], max(0, int(ctx) - int(out_tok) - 6000 - _tok(prompt) - _tok(subject_defs) - 800)
         for j in range(len(summaries) - 1, -1, -1):          # 從最近一窗往回加，加到上下文用完為止
-            line = f"w{j} ({_ts(p['wins'][j][0])}–{_ts(p['wins'][j][1])}): {summaries[j]}"
+            line = f"part {j + 1} ({_ts(p['wins'][j][0])}–{_ts(p['wins'][j][1])}): {summaries[j]}"
             if _tok(line) > budget:
                 break
             memory.insert(0, line)
             budget -= _tok(line)
         ctx_lines = [
-            f"[LONG VIDEO — context window w{i} of w0..w{p['n'] - 1}] This prompt is ONE window of a continuous single-take "
-            f"video rendered with tela --window-frames {p['wf']} --window-overlap {LV_OVERLAP}. Write only this window: "
-            f"{p['wf'] / LV_FPS:.1f} seconds (global {_ts(a)}–{_ts(b)} of {_ts(p['total'])}), 3–5 causal action beats, "
-            f"no resolution or aspect ratio, no hard cuts to another scene.",
+            f"[Instruction, do not copy into the output] Long single-take video split into {p['n']} context windows of "
+            f"{p['wf'] / LV_FPS:.1f} seconds for tela; you are writing part {i + 1} of {p['n']} "
+            f"(story time {_ts(a)}–{_ts(b)} of {_ts(p['total'])}). Write ONLY this part as a complete prompt with every section. "
+            f"Start detailed_description with [Shot 1] (no timestamp); times inside this part start at 0. "
+            f"Never write window numbers, part numbers or time ranges like '@15-30s' in the prompt. "
+            f"3–5 causal action beats, no resolution or aspect ratio, no hard cut to another scene.",
         ]
         if beat:
             ctx_lines.append(f"Beat for this window: {beat}")
@@ -966,12 +977,13 @@ def run_h3_long(channel, tpl, prompt, task, first, last, gallery, rewrite, lang,
         if subject_defs:
             hard = (hard + "\n\n" if hard else "") + ("Copy this subject_definitions block verbatim, character for character, "
                                                       "and list every subject even if absent in this window:\n" + subject_defs)
-        out = run_h3(channel, tpl, f"{prompt}\n\n" + "\n\n".join(ctx_lines), task, first, last, gallery,
+        out = _h3_once(channel, tpl, f"{prompt}\n\n" + "\n\n".join(ctx_lines), task, first, last, gallery,
                      max(1, round(p["wf"] / LV_FPS)), _opt(h3, "AUTO_SHOT_COUNT", "AUTO"), rewrite, lang, words,
                      preset, director, quality, creation, profile, prompt_mode, ref_template, ref_ctx, hard,
                      video_urls, int(seed or 0) + i, rule_names, rule_target, color_sel, color_scope, creator_sel,
                      storyboard)
         text = out[0] if isinstance(out, (tuple, list)) else out
+        text = re.sub(r"(?im)^\s*(window|part)\s*\d+[^\n]*\n", "", text or "")
         secs, clean = lv_sections(text)
         if i == 0:
             subject_defs = secs.get("subject_definitions:", "")
@@ -979,16 +991,8 @@ def run_h3_long(channel, tpl, prompt, task, first, last, gallery, rewrite, lang,
         summaries.append((secs.get("summary:") or secs.get("integrated_multimodal_description:", "")[:400]).replace("\n", " "))
         desc = secs.get("detailed_description:") or secs.get("integrated_multimodal_description:") or clean
         last_tail = " ".join(re.split(r"(?<=[.!?。！？])\s+", desc.strip())[-2:])
-    combined = "\n||\n".join(segs)
-    fd, path = tempfile.mkstemp(prefix="h3_long_", suffix=".txt")
-    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-        f.write(combined)
-    cmd = (f"tela render --checkpoint <checkpoint> --spark on --frames {p['total']} --audio generate \\\n"
-           f"  --window-frames {p['wf']} --window-overlap {LV_OVERLAP} --window-blend {blend} --window-rope local \\\n"
-           f"  --ref <角色圖>:0.92mp --prompt @{Path(path).name} -o long_{p['total']}f.mp4")
-    if blend.startswith(("warmup", "average")):
-        cmd += "\n# warmup / average 只能配 0 歷史取樣器（lcm、euler、euler_ancestral、res_2s、piflow）；多步取樣器請改 --window-blend pin"
-    return combined, cmd, path
+    return "\n||\n".join(segs)
+
 
 
 def run_m3(channel, idea, lyrics_mode, lyrics, lyrics_lang, custom_lang, duration, rewrite, quality,
@@ -1522,7 +1526,11 @@ def build_ui():
                         gal = gr.Gallery(type="pil", label="參考圖（Ref2VA / Hybrid，最多 9 張，依序為 Picture 1…）",
                                          interactive=True, columns=5, height=170)
                         with gr.Row():
-                            duration = gr.Slider(1, 30, value=ND(H3_DEF, "duration_seconds", fallback=5), step=1, label="目標時長（秒）")
+                            duration = gr.Slider(1, 300, value=ND(H3_DEF, "duration_seconds", fallback=5), step=1,
+                                                 label="目標時長（秒；超過 30 秒請勾選 tela 長片分段）")
+                        with gr.Row():
+                            lv_on = gr.Checkbox(value=False, label="tela 長片分段（||）：時長超過一窗時逐窗生成，段與段用 || 接起來")
+                            lv_win = gr.Slider(12, 15, value=15, step=1, label="每窗秒數")
                         shot_opts = _opt(h3, "SHOT_COUNT_OPTIONS", ["AUTO"])
                         shots = gr.Radio(shot_opts, value=ND(H3_NODE, "shot_count", shot_opts), label="鏡頭數量")
                         rewrite = gr.Radio(_opt(h3, "REWRITE_MODES", ["strict", "balanced", "creative"]),
@@ -1570,27 +1578,6 @@ def build_ui():
                                 relay_count = gr.Number(label="Relay 事件數（0 = 自動；不是鏡頭數）", value=0, precision=0)
                                 relay_secs = gr.Number(label="Relay 精確秒數（0 = 沿用目標時長）", value=0)
                             relay_ranges = gr.Textbox(label="Relay 指定時間（選填，例：0-3,3-6,6-10）")
-                        with gr.Accordion("🎬 長片模式（long-video：|| 分窗，每窗 12–15 秒，可到 3–5 分鐘以上）", open=False):
-                            gr.Markdown("一窗一次 LLM 請求，依序生成並帶入前情與上一窗結尾狀態；第一窗的 `subject_definitions:` "
-                                        "會一字不改套到每一窗，最後用單獨一行的 `||` 接起來。**一鏡到底**用這裡；要硬切換場景請改用 `--shots`。")
-                            with gr.Row():
-                                lv_total = gr.Number(label="總長（秒）", value=60, minimum=16, precision=1)
-                                lv_win = gr.Slider(12, 15, value=15, step=1, label="每窗秒數（12–15）")
-                            with gr.Row():
-                                lv_ctx = gr.Number(label="LLM 上下文上限（tokens）", value=32768, precision=0)
-                                lv_out = gr.Number(label="單窗輸出預留（tokens）", value=4096, precision=0)
-                            lv_blend = gr.Radio(["warmup:4:5", "pin", "average"], value="warmup:4:5",
-                                                label="--window-blend（warmup 接縫最順；講話 / 多步取樣器用 pin）")
-                            lv_beats = gr.Textbox(label="分窗節拍（選填，每行一窗；行數不夠時最後一行沿用）", lines=4)
-                            lv_info = gr.Markdown(lv_plan_md(60, 15, 32768, 4096))
-                            with gr.Row():
-                                lv_btn = gr.Button("生成長片分窗提示詞", variant="primary")
-                                lv_pv = gr.Button("👁 預覽第一窗請求")
-                            lv_outbox = copy_box(label="長片提示詞（段與段之間是單獨一行的 ||）", lines=20)
-                            lv_cmd = code_box(label="tela 命令（提示詞以 UTF-8 TXT 傳入 --prompt @檔案）", lines=4)
-                            lv_file = gr.File(label="下載提示詞 TXT（UTF-8）")
-                            for c in (lv_total, lv_win, lv_ctx, lv_out):
-                                c.change(lv_plan_md, [lv_total, lv_win, lv_ctx, lv_out], lv_info)
                         btn = gr.Button("運行提示詞優化", variant="primary", size="lg")
                         out = copy_box(label="enhanced_prompt", lines=20)
                         with gr.Accordion("Relay 輸出（輸出模式選 Prompt Relay 時才有內容）", open=False, visible=bool(RELAY_MODES)):
@@ -1611,14 +1598,8 @@ def build_ui():
                      [ch, tpl, prompt, task, first, last, gal, duration, shots, rewrite, lang, words, preset,
                       director, quality, creation, profile, pmode, ref_template, ref_ctx, constraints, vurls, seed,
                       rule_sel, rule_target, color_sel, color_scope, creator_sel, storyboard,
-                      relay_mode, relay_count, relay_secs, relay_ranges],
+                      relay_mode, relay_count, relay_secs, relay_ranges, lv_on, lv_win],
                      [out, r_global, r_local, r_ranges, r_len, r_rep], full)
-                wire(lv_btn, lv_pv, run_h3_long,
-                     [ch, tpl, prompt, task, first, last, gal, rewrite, lang, words, preset,
-                      director, quality, creation, profile, pmode, ref_template, ref_ctx, constraints, vurls, seed,
-                      rule_sel, rule_target, color_sel, color_scope, creator_sel, storyboard,
-                      lv_total, lv_win, lv_beats, lv_ctx, lv_out, lv_blend],
-                     [lv_outbox, lv_cmd, lv_file], full)
 
             # ───────── MiniMax Music 3 ─────────
             with gr.Tab("Music 3"):
