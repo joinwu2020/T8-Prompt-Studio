@@ -890,12 +890,17 @@ LV_HEADERS = ("subject_definitions:", "summary:", "retention_analysis:", "detail
 
 def snap17(frames, minimum=39):
     """tela 的幀數規則：17k + 5（k ≥ 2）"""
-    k = max(2, round((float(frames) - 5) / 17))
+    k = max(2, -(-(float(frames) - 5) // 17))      # 非格線值往上補（與 tela --frames 相同）
+    k = int(k)
     return max(minimum, 17 * k + 5)
 
 
+LV_WINDOWS = {"124 f（5.2 秒，官方範例）": 124, "141 f（5.9 秒，官方範例）": 141,
+              "294 f（12.3 秒）": 294, "362 f（15.1 秒）": 362}
+
+
 def lv_plan(total_s, win_s, overlap=LV_OVERLAP):
-    wf = snap17(float(win_s) * LV_FPS)
+    wf = LV_WINDOWS.get(win_s) or snap17(float(win_s) * LV_FPS)
     total = snap17(float(total_s) * LV_FPS)
     stride = wf - overlap                      # 17j+5-22 一定是 17 的倍數，步距不會被吸附改變
     n = 1 if total <= wf else 1 + -(-(total - wf) // stride)
@@ -969,6 +974,10 @@ def run_h3_long(channel, tpl, prompt, task, first, last, gallery, rewrite, lang,
         if last_tail:
             ctx_lines.append("The previous window ended in this exact state; start this window from it "
                              "(pose, position, props, camera distance):\n" + last_tail)
+        ctx_lines.append("Dialogue, if any: about 2–3 words per second of this part, with (S1) and <d>[Language] ... </d>; "
+                         "never split one sentence across parts.")
+        if i > 0:
+            ctx_lines.append("Do not write any alignment / first-frame note line; start directly with the first section header.")
         if i < p["n"] - 1:
             ctx_lines.append("End this window on a calm, stable state (not the peak of an action) so the 22-frame overlap blends cleanly.")
         else:
@@ -987,7 +996,11 @@ def run_h3_long(channel, tpl, prompt, task, first, last, gallery, rewrite, lang,
         secs, clean = lv_sections(text)
         if i == 0:
             subject_defs = secs.get("subject_definitions:", "")
-        segs.append(lv_join_segment(clean, subject_defs))
+        seg = lv_join_segment(clean, subject_defs)
+        if i > 0:                                   # 對齊說明行只留在第 1 段
+            m = re.search(r"^(%s)\s*$" % "|".join(re.escape(x) for x in LV_HEADERS), seg, re.M)
+            seg = seg[m.start():] if m else seg
+        segs.append(seg)
         summaries.append((secs.get("summary:") or secs.get("integrated_multimodal_description:", "")[:400]).replace("\n", " "))
         desc = secs.get("detailed_description:") or secs.get("integrated_multimodal_description:") or clean
         last_tail = " ".join(re.split(r"(?<=[.!?。！？])\s+", desc.strip())[-2:])
@@ -1529,8 +1542,9 @@ def build_ui():
                             duration = gr.Slider(1, 300, value=ND(H3_DEF, "duration_seconds", fallback=5), step=1,
                                                  label="目標時長（秒；超過 30 秒請勾選 tela 長片分段）")
                         with gr.Row():
-                            lv_on = gr.Checkbox(value=False, label="tela 長片分段（||）：時長超過一窗時逐窗生成，段與段用 || 接起來")
-                            lv_win = gr.Slider(12, 15, value=15, step=1, label="每窗秒數")
+                            lv_on = gr.Checkbox(value=False, label="tela 長片分段（||）：時長超過一窗時逐窗生成，段與段用 || 接起來"
+                                                                    "（≤ 27 秒且顯存放得下時，官方建議單次生成、不分段）")
+                            lv_win = gr.Radio(list(LV_WINDOWS), value="362 f（15.1 秒）", label="--window-frames（重疊固定 22）")
                         shot_opts = _opt(h3, "SHOT_COUNT_OPTIONS", ["AUTO"])
                         shots = gr.Radio(shot_opts, value=ND(H3_NODE, "shot_count", shot_opts), label="鏡頭數量")
                         rewrite = gr.Radio(_opt(h3, "REWRITE_MODES", ["strict", "balanced", "creative"]),
