@@ -1,4 +1,4 @@
-# T8 Prompt Studio 2026/12/12
+# T8 Prompt Studio 2026/12/15
 
 讓 [comfyui-minimax-h3-prompt-enhancer-T8](https://github.com/T8mars/comfyui-minimax-h3-prompt-enhancer-T8) 節點**脫離 ComfyUI 單獨運行**的 Gradio WebUI。
 
@@ -12,7 +12,7 @@
 | YuE2 | YuE2 風格、歌詞與 ABC 樂譜 | style、lyrics、abc、請求 JSON、報告 |
 | Qwen Image 2.1 | 文生圖，或 1–10 張圖的圖像編輯提示詞 | rewritten_prompt、wh_ratio、請求 JSON、報告 |
 | H3 Image | MiniMax H3 Image 文生圖，或 1–16 張圖的圖像編輯提示詞（節點 1.41+） | expanded_prompt、aspect_ratio、official_json、報告 |
-| HappyWan | HappyWan 視頻提示詞（文字、參考圖、首尾幀、編輯、延長；超過 45 秒自動分段）（節點 1.46+） | enhanced_prompt、settings、bindings、segments、報告 JSON |
+| HappyWan | HappyWan 視頻提示詞（文字、參考圖、首尾幀、編輯、延長；可設提示詞條數、每段鏡頭數與總字數）（節點 1.46+，1.47 參數已對應） | enhanced_prompt、settings、bindings、segments、報告 JSON |
 | MOSS Image | MOSS Image 的 Caption / Layout 提示詞（節點 1.36+） | positive_prompt、width、height、draft_json、報告 |
 
 > [!IMPORTANT]
@@ -41,7 +41,7 @@
 | 項目 | 說明 |
 |---|---|
 | Python | 3.10 以上（已測試 3.12、3.13） |
-| T8 節點 | 必須先安裝 [comfyui-minimax-h3-prompt-enhancer-T8](https://github.com/T8mars/comfyui-minimax-h3-prompt-enhancer-T8)；已測試 1.46.0 |
+| T8 節點 | 必須先安裝 [comfyui-minimax-h3-prompt-enhancer-T8](https://github.com/T8mars/comfyui-minimax-h3-prompt-enhancer-T8)；已測試 1.47.3 |
 | ComfyUI | **不需要啟動**。節點裝在 `ComfyUI/custom_nodes/` 底下時，本地 GGUF 預設讀取 `ComfyUI/models/LLM` |
 | LLM | 擇一或多組：OpenAI 相容 API（LM Studio、llama-server、vLLM、NVIDIA…）、本地 llama.cpp、Strata、貞貞平價小屋、貞貞的 AI 工坊 |
 
@@ -235,6 +235,14 @@ llama-server -m UD-Q4_K_M\Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.ggu
 | OpenAI 相容沒填 Base URL、網址不是 http(s)、沒填模型 ID | NVIDIA 網址但模型 ID 沒有 `/` |
 | Strata 位址不是 http(s) | Strata 在區網但沒填 API Key |
 | 平價小屋 / AI 工坊填了 Base URL | |
+
+### Agent 靈魂（每個來源各自的人格 / 提示詞風格）
+
+每個 API 來源都可以在「🧬 Agent 靈魂」寫一段人格設定（身份、本質、口吻、偏好題材、用詞習慣），也可以從 `.md` / `.txt` 載入。選用這個來源的分頁，送出的每次請求都會把它放在 system 訊息最前面，留空就不套用。Strata 來源一樣有效；本地 llama-cpp-python 路線不套用。
+
+- 靈魂只影響**語氣、用詞與創作取向**；輸出格式、必要段落、輸出語言與長度仍以節點規則為準，所以像「收到任務只回一句『好』」這類聊天用的回應規則，不會出現在提示詞結果裡。
+- 同一個模型可以存成多個來源，各配不同的靈魂（例如「寫實紀錄片」「古風仙俠」），在分頁上切換來源就是切換風格。
+- 「👁 預覽完整請求」可以看到靈魂實際放進 system 訊息的位置。
 
 ### 設定檔
 

@@ -120,6 +120,7 @@ PROFILE_DEFAULTS = {
     "local_video_sample_fps": float(getattr(LOCAL_PV, "DEFAULT_VIDEO_SAMPLE_FPS", 1.0)),
     "strata_allow_private": False,
     "extra_body": "",
+    "soul": "",
 }
 DEFAULT_PROFILES = [
     {**PROFILE_DEFAULTS, "name": "LM Studio", "type": T_OPENAI,
@@ -363,6 +364,7 @@ def provider_kwargs(profile_name: str) -> dict:
         "local_video_sample_fps": float(p["local_video_sample_fps"]),
     }
     _TL.extra_body = None
+    _TL.soul = (p.get("soul") or "").strip() or None
     if t == T_OPENAI:
         kw.update(api_key=p["api_key"], openai_base_url=p["base_url"], custom_model=p["model"])
         try:
@@ -414,9 +416,35 @@ def _deep_merge(base, extra):
     return out
 
 
+SOUL_HEADER = ("[Agent soul — persona and writing voice for this source. It shapes tone, word choice and creative "
+               "taste only. The task instructions that follow (output format, required sections, language, length, "
+               "safety and no-commentary rules) always take priority: output only what the task asks for, with no "
+               "greeting, confirmation or remarks outside it.]")
+
+
+def apply_soul(messages):
+    """把這個 API 來源的 Agent 靈魂放在 system 訊息最前面；沒有 system 訊息就新增一則"""
+    soul = getattr(_TL, "soul", None)
+    if not soul or not isinstance(messages, list):
+        return messages
+    block = f"{SOUL_HEADER}\n{soul}\n[End of agent soul]"
+    msgs = [dict(m) if isinstance(m, dict) else m for m in messages]
+    for m in msgs:
+        if isinstance(m, dict) and m.get("role") == "system":
+            c = m.get("content")
+            if isinstance(c, list):
+                m["content"] = [{"type": "text", "text": block + "\n\n"}] + c
+            else:
+                m["content"] = block + "\n\n" + str(c or "")
+            return msgs
+    return [{"role": "system", "content": block}] + msgs
+
+
 def _patched_request(self, method, url, *args, **kwargs):
     cap = getattr(_TL, "cap", None)
     payload = kwargs.get("json")
+    if getattr(_TL, "soul", None) and str(method).upper() == "POST" and isinstance(payload, dict) and "messages" in payload:
+        payload = kwargs["json"] = {**payload, "messages": apply_soul(payload["messages"])}
     extra = getattr(_TL, "extra_body", None)
     if extra and str(method).upper() == "POST" and isinstance(payload, dict) and "messages" in payload:
         payload = kwargs["json"] = _deep_merge(payload, extra)
@@ -435,6 +463,7 @@ try:
     _orig_strata_complete = _STRATA.StrataRun.complete
 
     def _patched_strata_complete(self, messages, *args, **kwargs):
+        messages = apply_soul(messages)
         cap = getattr(_TL, "cap", None)
         if cap is not None:
             model = (self.settings.model if getattr(self, "settings", None) else "AUTO")
@@ -1099,7 +1128,8 @@ except Exception as _e:  # noqa: BLE001
 
 
 def run_hw(channel, prompt, task, model, duration, part, lang, director_profile, first, last, gallery,
-           ratio, resolution, shot_count, rewrite, target_chars, constraints, ref_ctx, quality, seed):
+           ratio, resolution, shot_count, rewrite, target_chars, constraints, ref_ctx, quality, seed,
+           prompt_count=0, total_chars=0):
     imgs = [to_array(x) for x in (gallery or [])][:50]
     refs = {f"image{i + 1}": a for i, a in enumerate(a for a in imgs if a is not None)} or None
     out = call_filtered(
@@ -1109,6 +1139,7 @@ def run_hw(channel, prompt, task, model, duration, part, lang, director_profile,
         reference_images=refs, ratio=ratio, resolution=resolution, shot_count=int(shot_count),
         rewrite_mode=rewrite, target_chars=int(target_chars), constraints=constraints or "",
         reference_context=ref_ctx or "", quality_mode=quality, seed=int(seed or 0),
+        prompt_count=int(prompt_count or 0), total_chars=int(total_chars or 0),
         **provider_kwargs(channel))
     vals = list(tuple(out)) + [""] * 5
     return tuple(vals[:5])
@@ -1141,7 +1172,7 @@ def run_moss(channel, prompt, operation, fmt, width, height, lang, gallery, lock
 # ═════════════════════════ API 來源管理（設定頁互動）═════════════════════════
 FORM_KEYS = ["name", "type", "base_url", "model", "api_key", "workshop_model", "strata_allow_private",
              "local_model", "local_mmproj", "local_context_size", "local_max_tokens", "local_think_mode",
-             "local_unload_policy", "local_reasoning_effort", "local_comfy_memory_policy", "local_video_sample_fps", "extra_body"]
+             "local_unload_policy", "local_reasoning_effort", "local_comfy_memory_policy", "local_video_sample_fps", "extra_body", "soul"]
 TYPE_HINTS = {
     T_OPENAI: "LM Studio、llama-server、vLLM、NVIDIA（`https://integrate.api.nvidia.com/v1/chat/completions`）等。"
               "Base URL 可含或不含 `/chat/completions`。",
@@ -1485,6 +1516,13 @@ def build_ui():
                                           label="額外請求參數 JSON（選填，合併進每次請求；例：Qwen4 關閉思考 "
                                                 '{"chat_template_kwargs": {"reasoning_effort": "off"}}）',
                                           visible=p0["type"] == T_OPENAI)
+                        with gr.Accordion("🧬 Agent 靈魂（這個來源的人格 / 提示詞風格，選填）", open=bool(p0.get("soul"))):
+                            f_soul = gr.Textbox(value=p0.get("soul", ""), lines=10, show_label=False,
+                                                placeholder="寫這個來源的人格、口吻與創作偏好，例如：身份、本質、風格、偏好題材。\n"
+                                                            "會放在 system 訊息最前面，只影響用詞與風格；輸出格式、段落、語言仍以節點規則為準。")
+                            f_soul_up = gr.File(label="從 .md / .txt 載入", file_types=[".md", ".txt"], height=70)
+                            f_soul_up.upload(lambda f: Path(getattr(f, "name", f)).read_text(encoding="utf-8-sig", errors="replace"),
+                                             f_soul_up, f_soul)
                         f_hint = gr.Markdown()
                         with gr.Row():
                             f_save = gr.Button("💾 儲存此來源", variant="primary")
@@ -1515,7 +1553,7 @@ def build_ui():
 
                 profile_form = [f_name, f_type, f_url, f_model, f_key, f_wmodel, f_strata,
                                 f_lmodel, f_mmproj, f_ctx, f_max, f_think, f_unload,
-                                f_effort, f_mem, f_fps, f_extra]
+                                f_effort, f_mem, f_fps, f_extra, f_soul]
                 settings_ui = dict(list=s_list, form=profile_form, vis=[f_url, f_model, f_key, f_wmodel, f_strata,
                                                                         f_local, f_extra, f_hint],
                                    new=s_new, dup=s_dup, star=s_star, delete=s_del, info=s_info, save=f_save,
@@ -1808,7 +1846,11 @@ def build_ui():
                                 lang8 = gr.Radio(["English", "中文"], value="English", label="輸出語言")
                             with gr.Row():
                                 dur8 = gr.Number(label="總秒數（-1 自動；超過 45 秒自動分段）", value=5, precision=0)
-                                part8 = gr.Number(label="輸出第幾段", value=1, precision=0, minimum=1)
+                                shot8 = gr.Number(label="每段鏡頭數 SHOTS（0 自動，最多 99）", value=0, precision=0, minimum=0, maximum=99)
+                            with gr.Row():
+                                pc8 = gr.Number(label="提示詞條數（0 自動分段）", value=0, precision=0, minimum=0, maximum=100)
+                                tc8 = gr.Number(label="提示詞總字數（0 自動）", value=0, precision=0, minimum=0, maximum=25000)
+                                part8 = gr.Number(label="輸出段號（非鏡數）", value=1, precision=0, minimum=1)
                             dprof8 = gr.Radio(["basic", "local_drama", "clay"], value="basic", label="導演方案")
                             with gr.Row():
                                 first8 = gr.Image(type="pil", label="首幀", height=140)
@@ -1820,8 +1862,7 @@ def build_ui():
                                     ratio8 = gr.Radio(["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"], value="adaptive", label="畫幅")
                                     res8 = gr.Radio(["720P", "1080P", "480P"], value="720P", label="解析度")
                                 with gr.Row():
-                                    shot8 = gr.Number(label="每段鏡數（0 自動）", value=0, precision=0)
-                                    chars8 = gr.Number(label="每段目標字元（0 自動）", value=0, precision=0)
+                                    chars8 = gr.Number(label="每段目標字數（總字數為 0 時生效）", value=0, precision=0)
                                 rw8 = gr.Radio(["balanced", "strict", "creative"], value="balanced", label="改寫力度")
                                 q8 = gr.Radio(["check", "off", "repair"], value="check", label="質量流程")
                                 cons8 = gr.Textbox(label="硬約束", lines=2)
@@ -1837,7 +1878,7 @@ def build_ui():
                                 w_rep = code_box(label="enhancement_report_json", lines=8)
                             pv8, full8 = request_panel()
                     wire(btn8, pv8, run_hw, [ch8, prompt8, task8, model8, dur8, part8, lang8, dprof8, first8, last8, gal8,
-                                             ratio8, res8, shot8, rw8, chars8, cons8, ctx8, q8, seed8],
+                                             ratio8, res8, shot8, rw8, chars8, cons8, ctx8, q8, seed8, pc8, tc8],
                          [w_out, w_set, w_bind, w_seg, w_rep], full8)
 
             # ───────── MOSS Image ─────────
