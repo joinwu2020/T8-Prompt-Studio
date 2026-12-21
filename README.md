@@ -1,4 +1,4 @@
-# T8 Prompt Studio 2026/12/15
+# T8 Prompt Studio 2026/12/21
 
 讓 [comfyui-minimax-h3-prompt-enhancer-T8](https://github.com/T8mars/comfyui-minimax-h3-prompt-enhancer-T8) 節點**脫離 ComfyUI 單獨運行**的 Gradio WebUI。
 
@@ -41,7 +41,7 @@
 | 項目 | 說明 |
 |---|---|
 | Python | 3.10 以上（已測試 3.12、3.13） |
-| T8 節點 | 必須先安裝 [comfyui-minimax-h3-prompt-enhancer-T8](https://github.com/T8mars/comfyui-minimax-h3-prompt-enhancer-T8)；已測試 1.47.3 |
+| T8 節點 | 必須先安裝 [comfyui-minimax-h3-prompt-enhancer-T8](https://github.com/T8mars/comfyui-minimax-h3-prompt-enhancer-T8)；已測試 1.47.5 |
 | ComfyUI | **不需要啟動**。節點裝在 `ComfyUI/custom_nodes/` 底下時，本地 GGUF 預設讀取 `ComfyUI/models/LLM` |
 | LLM | 擇一或多組：OpenAI 相容 API（LM Studio、llama-server、vLLM、NVIDIA…）、本地 llama.cpp、Strata、貞貞平價小屋、貞貞的 AI 工坊 |
 
